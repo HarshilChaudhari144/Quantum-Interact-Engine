@@ -1,96 +1,77 @@
 #include "Physics.hpp"
+#include <iostream>
 
-Atom::Atom(std::string el, simd_float3 pos) : element(el), position(pos) {
-    if (el == "H") setupHydrogen();
-    else if (el == "C") setupCarbon();
+void Molecule::addAtom(std::string element, simd_float3 pos) {
+    int z = (element == "H") ? 1 : (element == "C" ? 6 : 0);
+    atoms.push_back({element, pos, z});
+    geometryVersion++;
+    buildBasisSet();
 }
 
-void Atom::setupHydrogen() {
-    // 1s Orbital
-    Orbital s1; s1.name = "1s"; s1.type = 0;
-    s1.primitives = {{3.42525f, 0.15433f}, {0.62391f, 0.53533f}, {0.16886f, 0.44463f}};
-    orbitals.push_back(s1);
+void Molecule::buildBasisSet() {
+    basisSet.clear();
+    for (int i = 0; i < atoms.size(); ++i) {
+        addSTO3G(atoms[i].atomicNumber, atoms[i].position, i);
+    }
+
+    // Initialize Matrices to zero based on basis size (N x N)
+    long N = basisSet.size();
+    densityMatrix = Eigen::MatrixXf::Zero(N, N);
+    coefficientMatrix = Eigen::MatrixXf::Identity(N, N);
+    overlapMatrix = Eigen::MatrixXf::Identity(N, N);
 }
 
-// void Atom::setupCarbon() {
-//     // 2s Orbital
-//     Orbital s2; s2.name = "2s"; s2.type = 0;
-//     s2.primitives = {{2.9412f, -0.09996f}, {0.6834f, 0.39951f}, {0.2222f, 0.73603f}};
-//     orbitals.push_back(s2);
+void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
+    if (atomicNumber == 1) { // Hydrogen
+        // 1s Orbital
+        BasisFunction s1;
+        s1.center = pos; s1.type = ShellType::S; s1.atomIndex = atomIdx;
+        s1.primitives = {{3.42525f, 0.15433f}, {0.62391f, 0.53533f}, {0.16886f, 0.44463f}};
+        basisSet.push_back(s1);
+    } 
+    else if (atomicNumber == 6) { // Carbon
+        // 1s Core
+        BasisFunction s1;
+        s1.center = pos; s1.type = ShellType::S; s1.atomIndex = atomIdx;
+        s1.primitives = {{71.6168f, 0.15433f}, {13.0450f, 0.53533f}, {3.2550f, 0.44463f}};
+        basisSet.push_back(s1);
 
-//     // 2p Orbitals (Commonly shared radial primitives in STO-3G)
-//     std::vector<Gaussian> pPrims = {{2.9412f, 0.15591f}, {0.6834f, 0.60768f}, {0.2222f, 0.39195f}};
-    
-//     Orbital px; px.name = "2px"; px.type = 1; px.primitives = pPrims; orbitals.push_back(px);
-//     Orbital py; py.name = "2py"; py.type = 2; py.primitives = pPrims; orbitals.push_back(py);
-//     Orbital pz; pz.name = "2pz"; pz.type = 3; pz.primitives = pPrims; orbitals.push_back(pz);
-// }
-void Atom::setupCarbon() {
-    // --- 1. Carbon 1s (Core) ---
-    // No node here, just a very tight, dense sphere.
-    Orbital s1; s1.name = "1s"; s1.type = 0;
-    s1.primitives = {
-        {71.6168f, 0.15433f}, 
-        {13.0450f, 0.53533f}, 
-        {3.25505f, 0.44463f}
-    };
-    orbitals.push_back(s1);
+        // 2s Valence
+        BasisFunction s2;
+        s2.center = pos; s2.type = ShellType::S; s2.atomIndex = atomIdx;
+        s2.primitives = {{3.42525f, -0.09996f}, {0.62391f, 0.39951f}, {0.16886f, 0.73603f}};
+        basisSet.push_back(s2);
 
-    // --- 2. Carbon 2s (Valence) ---
-    // This HAS the radial node. 
-    // The negative d-coefficient on the first primitive creates the Magenta core.
-    Orbital s2; s2.name = "2s"; s2.type = 0;
-    s2.primitives = {
-        {3.42f, -1.800f}, // The negative 'd' that creates Magenta
-        {0.62f,  0.800f}, 
-        {0.16f,  1.200f}
-    };
-    orbitals.push_back(s2);
-
-    // --- 3. Carbon 2p (Shared primitives) ---
-    std::vector<Gaussian> pPrims = {
-        {2.94125f, 0.15591f}, 
-        {0.68348f, 0.60768f}, 
-        {0.22228f, 0.39195f}
-    };
-    
-    Orbital px; px.name = "2px"; px.type = 1; px.primitives = pPrims; orbitals.push_back(px);
-    Orbital py; py.name = "2py"; py.type = 2; py.primitives = pPrims; orbitals.push_back(py);
-    Orbital pz; pz.name = "2pz"; pz.type = 3; pz.primitives = pPrims; orbitals.push_back(pz);
+        // 2p Valence (Shared exponents for px, py, pz in STO-3G)
+        std::vector<GaussianPrimitive> pPrims = {{3.42525f, 0.15591f}, {0.62391f, 0.60768f}, {0.16886f, 0.39195f}};
+        
+        for (int t = 1; t <= 3; ++t) {
+            BasisFunction p;
+            p.center = pos; p.atomIndex = atomIdx;
+            p.type = static_cast<ShellType>(t);
+            p.primitives = pPrims;
+            basisSet.push_back(p);
+        }
+    }
 }
 
-AtomData Atom::getGPUData() const {
-    AtomData data;
-    // Pack position into float4
-    data.position = simd_make_float4(position.x, position.y, position.z, 0.0f);
-    
-    const Orbital& orb = orbitals[selectedOrbitalIndex % orbitals.size()];
-    data.type = orb.type;
-    data.viewMode = showCombinedDensity ? 1 : 0;
-
-    // Explicitly pack the 3 primitives into x, y, z of the float4
-    data.alpha = simd_make_float4(orb.primitives[0].alpha, 
-                                 orb.primitives[1].alpha, 
-                                 orb.primitives[2].alpha, 0.0f);
-    
-    data.d = simd_make_float4(orb.primitives[0].d, 
-                             orb.primitives[1].d, 
-                             orb.primitives[2].d, 0.0f);
+std::vector<GPUBasisFunction> Molecule::getGPUBasisData() const {
+    std::vector<GPUBasisFunction> data;
+    for (const auto& bf : basisSet) {
+        GPUBasisFunction gbf;
+        gbf.center = simd_make_float4(bf.center.x, bf.center.y, bf.center.z, (float)bf.type);
+        
+        // Pack 3 primitives into float4 components
+        gbf.alphas = simd_make_float4(bf.primitives[0].alpha, bf.primitives[1].alpha, bf.primitives[2].alpha, 0.0f);
+        gbf.coeffs = simd_make_float4(bf.primitives[0].d, bf.primitives[1].d, bf.primitives[2].d, 0.0f);
+        
+        data.push_back(gbf);
+    }
     return data;
 }
 
-namespace QuantumMath {
-    float calculateOverlap(const Atom& a, const Atom& b) {
-        float dist = simd_distance(a.position, b.position);
-        // Scientific approximation: Overlap of two 1s-like clouds
-        // Falloff based on Bohr radius (~0.529 A)
-        return expf(-dist * 0.85f) * (1.0f + dist * 0.85f);
-    }
-
-    void solveBond(float S, float& c1, float& c2) {
-        // Simple LCAO normalization for the bonding MO: psi = (phiA + phiB) / sqrt(2 + 2S)
-        float norm = 1.0f / sqrtf(2.0f + 2.0f * fmaxf(S, -0.99f));
-        c1 = norm;
-        c2 = norm;
-    }
+int Molecule::getTotalElectrons() const {
+    int total = 0;
+    for (const auto& a : atoms) total += a.atomicNumber;
+    return total;
 }

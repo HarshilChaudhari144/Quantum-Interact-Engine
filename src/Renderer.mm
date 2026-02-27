@@ -10,16 +10,28 @@
 
 #include "imgui.h"
 #include "imgui_impl_metal.h"
-
 #include <fstream>
 #include <sstream>
+
+// We use 3 buffers to keep the GPU and CPU busy simultaneously
+static const int kMaxBuffersInFlight = 3;
 
 struct RendererImpl {
     id<MTLDevice> device;
     id<MTLCommandQueue> commandQueue;
     id<MTLRenderPipelineState> renderPSO;
     id<MTLComputePipelineState> computePSO;
-    id<MTLBuffer> vertexBuffer; 
+    
+    // Persistent GPU-side buffer for point cloud
+    id<MTLBuffer> pointBuffer; 
+    
+    // Triple-buffered resources for CPU->GPU streaming
+    id<MTLBuffer> uniformBuffers[kMaxBuffersInFlight];
+    id<MTLBuffer> basisBuffers[kMaxBuffersInFlight];
+    id<MTLBuffer> matrixBuffers[kMaxBuffersInFlight];
+    
+    dispatch_semaphore_t inFlightSemaphore;
+    uint8_t currentBufferIndex = 0;
     CAMetalLayer *metalLayer;
 };
 
@@ -29,6 +41,7 @@ MetalRenderer::MetalRenderer(GLFWwindow* window) {
 
     out->device = MTLCreateSystemDefaultDevice();
     out->commandQueue = [out->device newCommandQueue];
+    out->inFlightSemaphore = dispatch_semaphore_create(kMaxBuffersInFlight);
     
     // 1. Setup Layer
     NSWindow *nswin = glfwGetCocoaWindow(window);
@@ -38,111 +51,121 @@ MetalRenderer::MetalRenderer(GLFWwindow* window) {
     nswin.contentView.layer = out->metalLayer;
     nswin.contentView.wantsLayer = YES;
 
-    // 2. Load Shader Source
+    // 2. Load Shaders
     NSError *error = nil;
     std::string shaderPath = "Shaders.metal";
     std::ifstream t(shaderPath);
-    if (!t.is_open()) { t.open("../Shaders.metal"); }
-    if (!t.is_open()) {
-        printf("ERROR: Shaders.metal not found!\n");
-        exit(1);
-    }
+    if (!t.is_open()) t.open("../Shaders.metal");
     
     std::stringstream buffer;
     buffer << t.rdbuf();
     NSString *source = [NSString stringWithUTF8String:buffer.str().c_str()];
     id<MTLLibrary> library = [out->device newLibraryWithSource:source options:nil error:&error];
-    if (!library) {
-        printf("SHADER ERROR: %s\n", [[error localizedDescription] UTF8String]);
-        exit(1);
-    }
-
-    // 3. Setup Compute Pipeline
-    id<MTLFunction> kernelFn = [library newFunctionWithName:@"compute_points"];
-    out->computePSO = [out->device newComputePipelineStateWithFunction:kernelFn error:&error];
-
-    // 4. Setup Render Pipeline (THE FIX IS HERE)
+    
+    // 3. Pipelines
+    out->computePSO = [out->device newComputePipelineStateWithFunction:[library newFunctionWithName:@"compute_points"] error:&error];
+    
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.label = @"CloudRenderPipeline";
     pd.vertexFunction = [library newFunctionWithName:@"vertex_main"];
     pd.fragmentFunction = [library newFunctionWithName:@"fragment_main"];
-    
-    // Explicitly associate the color attachment
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm; 
     pd.colorAttachments[0].blendingEnabled = YES;
     pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
-    
-    // FORCE these to 1 and invalid to prevent the "0" error
-    pd.rasterSampleCount = 1; 
-    pd.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
-    pd.stencilAttachmentPixelFormat = MTLPixelFormatInvalid;
-    
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne; // Additive glow
     out->renderPSO = [out->device newRenderPipelineStateWithDescriptor:pd error:&error];
-    if (!out->renderPSO) {
-        printf("PIPELINE ERROR: %s\n", [[error localizedDescription] UTF8String]);
-        exit(1);
+
+    // 4. Allocate Triple-Buffers
+    // We assume a max of 32 basis functions for the workbench (C2H4 size)
+    for(int i=0; i<kMaxBuffersInFlight; i++) {
+        out->uniformBuffers[i] = [out->device newBufferWithLength:sizeof(GlobalUniforms) options:MTLResourceStorageModeShared];
+        out->basisBuffers[i] = [out->device newBufferWithLength:32 * sizeof(GPUBasisFunction) options:MTLResourceStorageModeShared];
+        out->matrixBuffers[i] = [out->device newBufferWithLength:32 * 32 * sizeof(float) options:MTLResourceStorageModeShared];
     }
 
-    // Allocate Buffer
-    out->vertexBuffer = [out->device newBufferWithLength:500000 * sizeof(simd_float4) 
-                                                 options:MTLResourceStorageModePrivate];
+    // Allocate Point Cloud Buffer (500k points)
+    out->pointBuffer = [out->device newBufferWithLength:500000 * sizeof(simd_float4) options:MTLResourceStorageModePrivate];
     
-    // Initialize ImGui Metal
     ImGui_ImplMetal_Init(out->device);
 }
 
 MetalRenderer::~MetalRenderer() {
+    RendererImpl* out = (RendererImpl*)impl;
+    for(int i=0; i<kMaxBuffersInFlight; i++) dispatch_semaphore_signal(out->inFlightSemaphore);
     ImGui_ImplMetal_Shutdown();
-    delete (RendererImpl*)impl;
+    delete out;
 }
 
-void MetalRenderer::render(const std::vector<AtomData>& atoms, const GlobalUniforms& uniforms) {
+void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) {
     RendererImpl* out = (RendererImpl*)impl;
     
-    id<MTLCommandBuffer> commandBuffer = [out->commandQueue commandBuffer];
-    id<CAMetalDrawable> drawable = [out->metalLayer nextDrawable];
-    if (!drawable) return;
+    // Wait for a buffer slot to become available
+    dispatch_semaphore_wait(out->inFlightSemaphore, DISPATCH_TIME_FOREVER);
+    out->currentBufferIndex = (out->currentBufferIndex + 1) % kMaxBuffersInFlight;
 
-    // --- PHASE 1: COMPUTE ---
+    // --- 1. Update Buffers for this frame ---
+    // Uniforms
+    memcpy(out->uniformBuffers[out->currentBufferIndex].contents, &uniforms, sizeof(GlobalUniforms));
+    
+    // Basis Functions
+    auto gpuBasis = mol.getGPUBasisData();
+    memcpy(out->basisBuffers[out->currentBufferIndex].contents, gpuBasis.data(), gpuBasis.size() * sizeof(GPUBasisFunction));
+    
+    // Matrix Data (Density or Coefficients)
+    float* matrixPtr = (float*)out->matrixBuffers[out->currentBufferIndex].contents;
+    if (uniforms.viewMode == 0) {
+        // Copy Coefficient Matrix (C)
+        for(int i=0; i<mol.basisSet.size(); ++i)
+            for(int j=0; j<mol.basisSet.size(); ++j)
+                matrixPtr[i * (int)mol.basisSet.size() + j] = mol.coefficientMatrix(i, j);
+    } else {
+        // Copy Density Matrix (P)
+        for(int i=0; i<mol.basisSet.size(); ++i)
+            for(int j=0; j<mol.basisSet.size(); ++j)
+                matrixPtr[i * (int)mol.basisSet.size() + j] = mol.densityMatrix(i, j);
+    }
+
+    id<MTLCommandBuffer> commandBuffer = [out->commandQueue commandBuffer];
+    
+    // --- 2. Compute Pass ---
     id<MTLComputeCommandEncoder> computeEncoder = [commandBuffer computeCommandEncoder];
     [computeEncoder setComputePipelineState:out->computePSO];
-    [computeEncoder setBuffer:out->vertexBuffer offset:0 atIndex:0];
-    
-    id<MTLBuffer> atomBuf = [out->device newBufferWithBytes:atoms.data() 
-                                                     length:atoms.size() * sizeof(AtomData) 
-                                                    options:MTLResourceStorageModeShared];
-    [computeEncoder setBuffer:atomBuf offset:0 atIndex:1];
-    [computeEncoder setBytes:&uniforms length:sizeof(GlobalUniforms) atIndex:2];
+    [computeEncoder setBuffer:out->pointBuffer offset:0 atIndex:0];
+    [computeEncoder setBuffer:out->basisBuffers[out->currentBufferIndex] offset:0 atIndex:1];
+    [computeEncoder setBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:2];
+    [computeEncoder setBuffer:out->matrixBuffers[out->currentBufferIndex] offset:0 atIndex:3];
 
-    MTLSize gridSize = MTLSizeMake(500000, 1, 1);
-    NSUInteger tgSize = out->computePSO.maxTotalThreadsPerThreadgroup;
-    [computeEncoder dispatchThreads:gridSize threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+    [computeEncoder dispatchThreads:MTLSizeMake(500000, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [computeEncoder endEncoding];
 
-    // --- PHASE 2: RENDER ---
+    // --- 3. Render Pass ---
+    id<CAMetalDrawable> drawable = [out->metalLayer nextDrawable];
+    if (!drawable) {
+        dispatch_semaphore_signal(out->inFlightSemaphore);
+        return;
+    }
+
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = drawable.texture;
     rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
     rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.01, 0.01, 0.03, 1.0);
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-    // IMPORTANT: Call NewFrame here before encoding if you aren't doing it in main
     ImGui_ImplMetal_NewFrame(rpd); 
 
     id<MTLRenderCommandEncoder> renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:rpd];
-    MTLViewport viewport = { 0.0, 0.0, (double)drawable.texture.width, (double)drawable.texture.height, 0.0, 1.0 };
-    [renderEncoder setViewport:viewport];
     [renderEncoder setRenderPipelineState:out->renderPSO];
-    [renderEncoder setVertexBuffer:out->vertexBuffer offset:0 atIndex:0];
-    [renderEncoder setVertexBytes:&uniforms length:sizeof(GlobalUniforms) atIndex:1];
-    
+    [renderEncoder setVertexBuffer:out->pointBuffer offset:0 atIndex:0];
+    [renderEncoder setVertexBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:1];
     [renderEncoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:500000];
 
-    // Draw UI
     ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), commandBuffer, renderEncoder);
-
     [renderEncoder endEncoding];
+
+    // Signal semaphore when GPU is done
+    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        dispatch_semaphore_signal(out->inFlightSemaphore);
+    }];
+
     [commandBuffer presentDrawable:drawable];
     [commandBuffer commit];
 }

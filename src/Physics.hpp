@@ -3,63 +3,61 @@
 
 #include <vector>
 #include <string>
-#include <cmath>
 #include <simd/simd.h>
+#include <Eigen/Dense>
 
-// STO-3G primitive
-struct Gaussian {
-    float alpha;
-    float d;
+// Standard STO-3G: 3 Primitives per Contracted Gaussian
+struct GaussianPrimitive {
+    float alpha; // Exponent
+    float d;     // Contraction coefficient
 };
 
-struct Orbital {
-    std::string name;
-    std::vector<Gaussian> primitives;
-    int type; // 0:s, 1:px, 2:py, 3:pz
+enum class ShellType { S, Px, Py, Pz };
+
+struct BasisFunction {
+    simd_float3 center;
+    ShellType type;
+    std::vector<GaussianPrimitive> primitives;
+    int atomIndex; // Which nucleus does this belong to?
 };
 
-// Data structure passed directly to the GPU
-struct AtomData {
-    simd_float4 position; // Use float4 for 16-byte alignment
-    simd_float4 alpha;    // .x, .y, .z will hold the 3 primitives
-    simd_float4 d;        // .x, .y, .z will hold the 3 coefficients
-    int type;
-    int viewMode;
-    float padding[2];     // Pad the rest of the 16-byte block
+// Data structure for the Metal Compute Shader (Aligned to 16 bytes)
+struct GPUBasisFunction {
+    simd_float4 center;     // .xyz = pos, .w = type
+    simd_float4 alphas;     // 3 primitives + padding
+    simd_float4 coeffs;     // 3 coefficients + padding
 };
 
-struct BondUniforms {
-    int atomA_idx;
-    int atomB_idx;
-    float c1, c2;
-    float transition;   // 0.0 to 1.0 (Morph)
-    int active;         // 0: Off, 1: On
-};
-
-class Atom {
-public:
-    simd_float3 position;
+struct Atom {
     std::string element;
-    std::vector<Orbital> orbitals;
-    int selectedOrbitalIndex = 0;
-    bool showCombinedDensity = false;
+    simd_float3 position;
+    int atomicNumber;
+};
 
-    Atom(std::string el, simd_float3 pos);
+class Molecule {
+public:
+    std::vector<Atom> atoms;
+    std::vector<BasisFunction> basisSet;
+
+    // The Core Matrices (Eigen)
+    // Linked to Apple Accelerate via CMake later
+    Eigen::MatrixXf densityMatrix;     // P
+    Eigen::MatrixXf coefficientMatrix; // C (MO Coefficients)
+    Eigen::MatrixXf overlapMatrix;     // S
     
-    // Returns data formatted for the Metal Buffer
-    AtomData getGPUData() const;
+    uint32_t geometryVersion = 0;
+
+    void addAtom(std::string element, simd_float3 pos);
+    void buildBasisSet(); // Converts Atoms into BasisFunctions
+    
+    // Preparation for Phase 3 (Shader)
+    std::vector<GPUBasisFunction> getGPUBasisData() const;
+    
+    // Helper to get total electrons
+    int getTotalElectrons() const;
 
 private:
-    void setupHydrogen();
-    void setupCarbon();
+    void addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx);
 };
-
-namespace QuantumMath {
-    // Calculates a simplified Overlap integral for visual LCAO
-    float calculateOverlap(const Atom& a, const Atom& b);
-    
-    // Computes bonding coefficients c1, c2
-    void solveBond(float S, float& c1, float& c2);
-}
 
 #endif
