@@ -15,13 +15,19 @@
 Molecule mol;
 int selectedAtomIdx = 0;
 int selectedMOIdx = 0;
-int currentViewMode = 0; // 0: MO, 1: Density
+int currentViewMode = 1;   // 0: MO, 1: Total Density
+int currentTheory = 0;     // 0: EHT (Fast), 1: RHF (Accurate)
 GlobalUniforms uniforms;
 
-float cameraDistance = 25.0f;
+float cameraDistance = 15.0f;
 simd_float2 cameraRotation = { 0.0f, 0.0f };
+bool autoSolve = true;
 
 // --- Math Helpers ---
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 simd_float4x4 make_perspective(float fov, float aspect, float near, float far) {
     float ys = 1.0f / tanf(fov * 0.5f);
     float xs = ys / aspect;
@@ -34,16 +40,22 @@ simd_float4x4 make_perspective(float fov, float aspect, float near, float far) {
     };
 }
 
+void solve_current_theory() {
+    if (currentTheory == 0) {
+        Solver::solveEHT(mol);
+    } else {
+        Solver::solveRHF(mol);
+    }
+}
+
 void handle_input(GLFWwindow* window, bool& geometryChanged) {
     if (mol.atoms.empty()) return;
-    float speed = 0.08f;
-    Atom& sel = mol.atoms[selectedAtomIdx];
-
+    float speed = 0.05f;
+    
     auto check_key = [&](int key, float dx, float dy, float dz) {
         if (glfwGetKey(window, key) == GLFW_PRESS) {
-            sel.position.x += dx;
-            sel.position.y += dy;
-            sel.position.z += dz;
+            simd_float3 pos = mol.atoms[selectedAtomIdx].position;
+            mol.updateAtomPosition(selectedAtomIdx, pos + simd_make_float3(dx, dy, dz));
             geometryChanged = true;
         }
     };
@@ -60,10 +72,10 @@ int main() {
     if (!glfwInit()) return -1;
 
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    GLFWwindow* window = glfwCreateWindow(1200, 900, "QuantumInteract Engine", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1280, 720, "QuantumInteract Engine v1.0", nullptr, nullptr);
     if (!window) return -1;
 
-    // --- High-DPI Setup ---
+    // --- High-DPI Setup for Mac ---
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -76,44 +88,55 @@ int main() {
     ImGui_ImplGlfw_InitForOther(window, true);
     MetalRenderer renderer(window);
 
-    // --- Initial Scene: Hydrogen Fluoride or Carbon-Hydrogen ---
-    mol.addAtom("C", simd_make_float3(0, 0, 0));
-    mol.addAtom("H", simd_make_float3(2.5f, 0, 0));
-    
-    // Initial Physics Solve
-    Solver::solveEHT(mol);
+    // --- Initial Scene: Water Molecule (H2O) ---
+    // mol.addAtom("O", simd_make_float3(0, 0, 0));
+    // mol.addAtom("H", simd_make_float3(1.8f, 1.4f, 0));
+    // mol.addAtom("H", simd_make_float3(-1.8f, 1.4f, 0));
+    mol.addAtom("H", simd_make_float3(0, 0, 0));
+    mol.addAtom("C", simd_make_float3(2.5f, 0, 0));
+    solve_current_theory();
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
         
         bool geometryChanged = false;
-        handle_input(window, geometryChanged);
+        if (!io.WantCaptureKeyboard) {
+            handle_input(window, geometryChanged);
+        }
 
-        if (geometryChanged) {
-            mol.buildBasisSet();  // Update basis positions
-            Solver::solveEHT(mol); // Re-run Quantum Solver
+        if (geometryChanged && autoSolve) {
+            solve_current_theory();
         }
 
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
-        // --- UI Panel ---
-        ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(350, 450), ImGuiCond_FirstUseEver);
-        ImGui::Begin("Quantum Workbench");
+        // --- Main UI Panel ---
+        ImGui::SetNextWindowSize(ImVec2(400, 600), ImGuiCond_FirstUseEver);
+        ImGui::Begin("Quantum Chemistry Control");
 
-        if (ImGui::CollapsingHeader("Molecular Stats", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::Text("Basis Functions: %d", (int)mol.basisSet.size());
-            ImGui::Text("Electrons: %d", mol.getTotalElectrons());
-            ImGui::Separator();
-            
-            if (ImGui::Button("Add Hydrogen")) mol.addAtom("H", {5,0,0});
-            if (ImGui::Button("Reset Scene")) {
-                mol.atoms.clear();
-                mol.addAtom("C", {0,0,0});
-                mol.addAtom("H", {2.5,0,0});
-                Solver::solveEHT(mol);
+        if (ImGui::CollapsingHeader("Solver Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const char* theories[] = { "Extended Hückel (Fast)", "Hartree-Fock (Accurate)" };
+            if (ImGui::Combo("Theory Mode", &currentTheory, theories, 2)) {
+                solve_current_theory();
             }
+            
+            if (currentTheory == 1) {
+                if (mol.isRHFConverged) {
+                    ImGui::TextColored(ImVec4(0, 1, 0, 1), "STATUS: RHF Converged");
+                } else {
+                    ImGui::TextColored(ImVec4(1, 0, 0, 1), "STATUS: Unconverged (Check Console)");
+                }
+                ImGui::Text("Iterations: %d", mol.lastIterationCount);
+                ImGui::Text("Last Delta E: %.8f", mol.lastDeltaE);
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Energy Readout", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::Text("Nuclear Repulsion:  %.4f Ha", mol.nuclearEnergy);
+            ImGui::Text("Electronic Energy: %.4f Ha", mol.electronicEnergy);
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(1, 1, 0, 1), "Total Energy:      %.4f Ha", mol.totalEnergy);
         }
 
         if (ImGui::CollapsingHeader("Visualization", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -121,23 +144,38 @@ int main() {
             ImGui::Combo("View Mode", &currentViewMode, modes, 2);
             
             if (currentViewMode == 0) {
-                ImGui::SliderInt("MO Index", &selectedMOIdx, 0, mol.basisSet.size() - 1);
-                ImGui::TextColored(ImVec4(0, 0.8, 1, 1), "Cyan: Positive Phase");
-                ImGui::TextColored(ImVec4(1, 0, 0.8, 1), "Magenta: Negative Phase");
+                ImGui::SliderInt("MO Index", &selectedMOIdx, 0, (int)mol.basisSet.size() - 1);
+            }
+            
+            ImGui::Checkbox("Enable Clipping", (bool*)&uniforms.clippingActive);
+            if (uniforms.clippingActive) {
+                ImGui::SliderFloat("Clip Z", &uniforms.clippingZ, -5.0f, 5.0f);
             }
         }
 
-        if (ImGui::CollapsingHeader("Interaction", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::Text("Selected Atom: %s (#%d)", mol.atoms[selectedAtomIdx].element.c_str(), selectedAtomIdx);
-            if (ImGui::Button("Switch Selection")) {
-                selectedAtomIdx = (selectedAtomIdx + 1) % mol.atoms.size();
+        if (ImGui::CollapsingHeader("Scene Management")) {
+            if (ImGui::Button("Add H")) mol.addAtom("H", {5,0,0});
+            ImGui::SameLine();
+            if (ImGui::Button("Add C")) mol.addAtom("C", {5,0,0});
+            ImGui::SameLine();
+            if (ImGui::Button("Add O")) mol.addAtom("O", {5,0,0});
+
+            if (ImGui::Button("Clear Molecule")) {
+                mol.atoms.clear();
+                mol.basisSet.clear();
+            }
+
+            ImGui::Separator();
+            ImGui::Text("Selected Atom: %d [%s]", selectedAtomIdx, mol.atoms.empty() ? "None" : mol.atoms[selectedAtomIdx].element.c_str());
+            if (ImGui::Button("Next Atom")) {
+                selectedAtomIdx = (selectedAtomIdx + 1) % std::max((int)mol.atoms.size(), 1);
             }
             ImGui::SliderFloat("Camera Distance", &cameraDistance, 5.0f, 50.0f);
         }
 
         ImGui::End();
 
-        // --- Matrix Updates ---
+        // --- Render Preparation ---
         int width, height;
         glfwGetFramebufferSize(window, &width, &height);
         float aspect = (float)width / (float)height;

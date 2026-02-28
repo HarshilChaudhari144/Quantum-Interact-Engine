@@ -5,19 +5,21 @@
 #include <Eigen/Eigenvalues>
 
 namespace Solver {
-    // Solves the electronic structure using Extended Hückel Theory (EHT)
-    // Updates mol.coefficientMatrix and mol.densityMatrix
+    // Phase 1: Fast/Stable approximation
     void solveEHT(Molecule& mol);
 
-    // Physical Constants (Valence State Ionization Potentials in Hartrees)
-    // These values determine the "energy levels" of the starting atomic orbitals
-    struct VSIP {
-        static constexpr float H_1s = -0.500f;   // -13.6 eV
-        static constexpr float C_2s = -0.786f;   // -21.4 eV
-        static constexpr float C_2p = -0.419f;   // -11.4 eV
-    };
+    // Phase 3: High-Accuracy Iterative Solver
+    void solveRHF(Molecule& mol, int maxIterations = 40, float tolerance = 1e-6f);
 
-    // Wolfsberg-Helmholz constant (Standard empirical value)
+    // Helper for Matrix Orthogonalization (S^-1/2)
+    Eigen::MatrixXf computeOrthogonalizer(const Eigen::MatrixXf& S);
+
+    // Physical Constants
+    struct VSIP {
+        static constexpr float H_1s = -0.500f;
+        static constexpr float C_2s = -0.786f;
+        static constexpr float C_2p = -0.419f;
+    };
     static constexpr float K_WH = 1.75f;
 }
 

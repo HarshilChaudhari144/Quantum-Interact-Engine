@@ -12,20 +12,20 @@ struct GaussianPrimitive {
     float d;     // Contraction coefficient
 };
 
-enum class ShellType { S, Px, Py, Pz };
+enum class ShellType { S = 0, Px = 1, Py = 2, Pz = 3 };
 
 struct BasisFunction {
     simd_float3 center;
     ShellType type;
     std::vector<GaussianPrimitive> primitives;
-    int atomIndex; // Which nucleus does this belong to?
+    int atomIndex; 
 };
 
 // Data structure for the Metal Compute Shader (Aligned to 16 bytes)
 struct GPUBasisFunction {
     simd_float4 center;     // .xyz = pos, .w = type
-    simd_float4 alphas;     // 3 primitives + padding
-    simd_float4 coeffs;     // 3 coefficients + padding
+    simd_float4 alphas;     // [0..2] = alphas, [3] = padding
+    simd_float4 coeffs;     // [0..2] = coeffs, [3] = padding
 };
 
 struct Atom {
@@ -39,21 +39,31 @@ public:
     std::vector<Atom> atoms;
     std::vector<BasisFunction> basisSet;
 
-    // The Core Matrices (Eigen)
-    // Linked to Apple Accelerate via CMake later
+    // --- Quantum Matrices (Eigen) ---
     Eigen::MatrixXf densityMatrix;     // P
-    Eigen::MatrixXf coefficientMatrix; // C (MO Coefficients)
+    Eigen::MatrixXf coefficientMatrix; // C
     Eigen::MatrixXf overlapMatrix;     // S
     
+    // --- Energy State ---
+    float totalEnergy = 0.0f;
+    float nuclearEnergy = 0.0f;
+    float electronicEnergy = 0.0f;
+    
+    // --- Lifecycle/Sync Flags ---
     uint32_t geometryVersion = 0;
+    bool isRHFConverged = false;
+    int lastIterationCount = 0;   // New: Track how many steps were taken
+    float lastDeltaE = 0.0f;      // New: Track the final error margin
 
     void addAtom(std::string element, simd_float3 pos);
-    void buildBasisSet(); // Converts Atoms into BasisFunctions
+    void updateAtomPosition(int index, simd_float3 newPos);
+    void buildBasisSet(); 
     
-    // Preparation for Phase 3 (Shader)
+    // Physical Calculations
+    void calculateNuclearRepulsion();
+    
+    // Preparation for GPU
     std::vector<GPUBasisFunction> getGPUBasisData() const;
-    
-    // Helper to get total electrons
     int getTotalElectrons() const;
 
 private:

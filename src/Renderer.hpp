@@ -7,13 +7,13 @@
 
 struct GLFWwindow;
 
-// Updated to match Shaders.metal and the Phase 4 logic
+// Must match Shaders.metal exactly
 struct GlobalUniforms {
     simd_float4x4 mvp;
     float time;
-    int basisCount;    // Replaces atomCount
-    int selectedMO;    // New: Which orbital column to show
-    int viewMode;      // New: 0 for MO, 1 for Density
+    int basisCount;
+    int selectedMO;    
+    int viewMode;      // 0: MO, 1: Density
     int clippingActive;
     float clippingZ;
 };
@@ -23,8 +23,7 @@ public:
     MetalRenderer(GLFWwindow* window);
     ~MetalRenderer();
 
-    // Changed signature: Now takes the Molecule object (which holds the matrices)
-    // instead of a vector of AtomData.
+    // Now accepts the Molecule object to extract P and C matrices
     void render(const Molecule& mol, const GlobalUniforms& uniforms);
 
     void* getImpl() { return impl; }
