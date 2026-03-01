@@ -15,12 +15,14 @@
 Molecule mol;
 int selectedAtomIdx = 0;
 int selectedMOIdx = 0;
-int currentViewMode = 1;   // 0: MO, 1: Total Density
+int selectedAOIdx = 0;     
+int currentViewMode = 1;   // 0: MO, 1: Density, 2: AO
 int currentTheory = 0;     // 0: EHT (Fast), 1: RHF (Accurate)
 GlobalUniforms uniforms;
 
 float cameraDistance = 15.0f;
-simd_float2 cameraRotation = { 0.0f, 0.0f };
+float cameraYaw = 0.0f;    // Fixed: Replaced simd_float2 with standard floats
+float cameraPitch = 0.0f;  // Fixed: Replaced simd_float2 with standard floats
 bool autoSolve = true;
 
 // --- Math Helpers ---
@@ -40,7 +42,32 @@ simd_float4x4 make_perspective(float fov, float aspect, float near, float far) {
     };
 }
 
+simd_float4x4 make_view_matrix(float distance, float yaw, float pitch) {
+    float cy = cosf(yaw);
+    float sy = sinf(yaw);
+    simd_float4x4 rotY = {
+        simd_make_float4(cy, 0, -sy, 0),
+        simd_make_float4(0, 1, 0, 0),
+        simd_make_float4(sy, 0, cy, 0),
+        simd_make_float4(0, 0, 0, 1)
+    };
+
+    float cp = cosf(pitch);
+    float sp = sinf(pitch);
+    simd_float4x4 rotX = {
+        simd_make_float4(1, 0, 0, 0),
+        simd_make_float4(0, cp, sp, 0),
+        simd_make_float4(0, -sp, cp, 0),
+        simd_make_float4(0, 0, 0, 1)
+    };
+
+    simd_float4x4 view = simd_mul(rotX, rotY);
+    view.columns[3] = simd_make_float4(0, 0, distance, 1);
+    return view;
+}
+
 void solve_current_theory() {
+    if (mol.atoms.empty()) return;
     if (currentTheory == 0) {
         Solver::solveEHT(mol);
     } else {
@@ -72,10 +99,9 @@ int main() {
     if (!glfwInit()) return -1;
 
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    GLFWwindow* window = glfwCreateWindow(1280, 720, "QuantumInteract Engine v1.0", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1280, 720, "QuantumInteract Engine v1.1", nullptr, nullptr);
     if (!window) return -1;
 
-    // --- High-DPI Setup for Mac ---
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -88,12 +114,7 @@ int main() {
     ImGui_ImplGlfw_InitForOther(window, true);
     MetalRenderer renderer(window);
 
-    // --- Initial Scene: Water Molecule (H2O) ---
-    // mol.addAtom("O", simd_make_float3(0, 0, 0));
-    // mol.addAtom("H", simd_make_float3(1.8f, 1.4f, 0));
-    // mol.addAtom("H", simd_make_float3(-1.8f, 1.4f, 0));
-    mol.addAtom("H", simd_make_float3(0, 0, 0));
-    mol.addAtom("C", simd_make_float3(2.5f, 0, 0));
+    mol.addAtom("C", simd_make_float3(0, 0, 0));
     solve_current_theory();
 
     while (!glfwWindowShouldClose(window)) {
@@ -111,8 +132,7 @@ int main() {
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
-        // --- Main UI Panel ---
-        ImGui::SetNextWindowSize(ImVec2(400, 600), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(400, 650), ImGuiCond_FirstUseEver);
         ImGui::Begin("Quantum Chemistry Control");
 
         if (ImGui::CollapsingHeader("Solver Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -122,76 +142,74 @@ int main() {
             }
             
             if (currentTheory == 1) {
-                if (mol.isRHFConverged) {
+                if (mol.isRHFConverged) 
                     ImGui::TextColored(ImVec4(0, 1, 0, 1), "STATUS: RHF Converged");
-                } else {
-                    ImGui::TextColored(ImVec4(1, 0, 0, 1), "STATUS: Unconverged (Check Console)");
-                }
-                ImGui::Text("Iterations: %d", mol.lastIterationCount);
+                else 
+                    ImGui::TextColored(ImVec4(1, 0, 0, 1), "STATUS: Unconverged");
                 ImGui::Text("Last Delta E: %.8f", mol.lastDeltaE);
             }
         }
 
-        if (ImGui::CollapsingHeader("Energy Readout", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::Text("Nuclear Repulsion:  %.4f Ha", mol.nuclearEnergy);
-            ImGui::Text("Electronic Energy: %.4f Ha", mol.electronicEnergy);
-            ImGui::Separator();
-            ImGui::TextColored(ImVec4(1, 1, 0, 1), "Total Energy:      %.4f Ha", mol.totalEnergy);
-        }
-
         if (ImGui::CollapsingHeader("Visualization", ImGuiTreeNodeFlags_DefaultOpen)) {
-            const char* modes[] = { "Molecular Orbital", "Total Density" };
-            ImGui::Combo("View Mode", &currentViewMode, modes, 2);
+            const char* modes[] = { "Molecular Orbital (MO)", "Total Density", "Atomic Orbital (AO)" };
+            ImGui::Combo("View Mode", &currentViewMode, modes, 3);
             
+            int maxIdx = (int)mol.basisSet.size() - 1;
             if (currentViewMode == 0) {
-                ImGui::SliderInt("MO Index", &selectedMOIdx, 0, (int)mol.basisSet.size() - 1);
+                ImGui::SliderInt("MO Index", &selectedMOIdx, 0, std::max(0, maxIdx));
+            } else if (currentViewMode == 2) {
+                ImGui::SliderInt("AO Index", &selectedAOIdx, 0, std::max(0, maxIdx));
+                if (maxIdx >= 0) {
+                    ImGui::Text("Orbital Type: %s", (mol.basisSet[selectedAOIdx].type == ShellType::S ? "S" : "P"));
+                }
             }
             
             ImGui::Checkbox("Enable Clipping", (bool*)&uniforms.clippingActive);
             if (uniforms.clippingActive) {
-                ImGui::SliderFloat("Clip Z", &uniforms.clippingZ, -5.0f, 5.0f);
+                ImGui::SliderFloat("Clip Z", &uniforms.clippingZ, -10.0f, 10.0f);
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Camera & Interaction", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::SliderFloat("Zoom", &cameraDistance, 5.0f, 50.0f);
+            ImGui::SliderFloat("Yaw", &cameraYaw, -M_PI, M_PI);
+            ImGui::SliderFloat("Pitch", &cameraPitch, -M_PI * 0.5f, M_PI * 0.5f);
+            
+            ImGui::Separator();
+            ImGui::Text("Selected Atom: %d [%s]", selectedAtomIdx, mol.atoms.empty() ? "None" : mol.atoms[selectedAtomIdx].element.c_str());
+            if (ImGui::Button("Cycle Atom Selection")) {
+                selectedAtomIdx = (selectedAtomIdx + 1) % std::max((int)mol.atoms.size(), 1);
             }
         }
 
         if (ImGui::CollapsingHeader("Scene Management")) {
-            if (ImGui::Button("Add H")) mol.addAtom("H", {5,0,0});
+            if (ImGui::Button("Add H")) mol.addAtom("H", {2,0,0});
             ImGui::SameLine();
-            if (ImGui::Button("Add C")) mol.addAtom("C", {5,0,0});
+            if (ImGui::Button("Add C")) mol.addAtom("C", {2,0,0});
             ImGui::SameLine();
-            if (ImGui::Button("Add O")) mol.addAtom("O", {5,0,0});
+            if (ImGui::Button("Add O")) mol.addAtom("O", {2,0,0});
 
             if (ImGui::Button("Clear Molecule")) {
                 mol.atoms.clear();
                 mol.basisSet.clear();
+                selectedAtomIdx = 0;
             }
-
-            ImGui::Separator();
-            ImGui::Text("Selected Atom: %d [%s]", selectedAtomIdx, mol.atoms.empty() ? "None" : mol.atoms[selectedAtomIdx].element.c_str());
-            if (ImGui::Button("Next Atom")) {
-                selectedAtomIdx = (selectedAtomIdx + 1) % std::max((int)mol.atoms.size(), 1);
-            }
-            ImGui::SliderFloat("Camera Distance", &cameraDistance, 5.0f, 50.0f);
         }
 
         ImGui::End();
 
-        // --- Render Preparation ---
         int width, height;
         glfwGetFramebufferSize(window, &width, &height);
         float aspect = (float)width / (float)height;
         
         simd_float4x4 proj = make_perspective(45.0f * (M_PI / 180.0f), aspect, 0.1f, 100.0f);
-        simd_float4x4 view = {
-            simd_make_float4(1, 0, 0, 0),
-            simd_make_float4(0, 1, 0, 0),
-            simd_make_float4(0, 0, 1, 0),
-            simd_make_float4(0, 0, cameraDistance, 1) 
-        };
+        simd_float4x4 view = make_view_matrix(cameraDistance, cameraYaw, cameraPitch);
 
         uniforms.mvp = simd_mul(proj, view);
         uniforms.time = (float)glfwGetTime();
         uniforms.basisCount = (int)mol.basisSet.size();
         uniforms.selectedMO = selectedMOIdx;
+        uniforms.selectedAO = selectedAOIdx;
         uniforms.viewMode = currentViewMode;
 
         ImGui::Render();
