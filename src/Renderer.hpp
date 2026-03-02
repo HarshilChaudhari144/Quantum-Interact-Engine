@@ -10,20 +10,23 @@ struct GLFWwindow;
 // GlobalUniforms: Must match Shaders.metal exactly
 // Aligned to 16-byte boundaries for Metal compatibility
 struct GlobalUniforms {
-    simd_float4x4 mvp;      // Traditional model-view-projection
-    simd_float4x4 invView;  // Required for Raymarching (World space ray setup)
-    simd_float4x4 invProj;  // Required for Raymarching (Screen to View setup)
-    simd_float4 cameraPos;  // World-space camera position (.xyz)
+    simd_float4x4 mvp;      // 64 bytes
+    simd_float4x4 invView;  // 64 bytes
+    simd_float4x4 invProj;  // 64 bytes
+    simd_float4 cameraPos;  // 16 bytes (World-space camera position)
     
-    float time;
-    int basisCount;
-    int selectedMO;
-    int selectedAO;    
+    float time;             // 4 bytes
+    int basisCount;         // 4 bytes
+    int selectedMO;         // 4 bytes
+    int selectedAO;         // 4 bytes
     
-    int viewMode;      // 0: MO, 1: Density, 2: AO
-    int clippingActive;
-    float clippingZ;
-    float resolutionScale; // Controls the internal render resolution relative to window
+    int viewMode;           // 4 bytes (0: MO, 1: Density, 2: AO)
+    int clippingActive;     // 4 bytes
+    float clippingZ;        // 4 bytes
+    float resolutionScale;  // 4 bytes (Half-res scaling factor)
+
+    simd_float4 gridMin;    // 16 bytes (World space start of voxel grid)
+    simd_float4 gridMax;    // 16 bytes (World space end of voxel grid)
 };
 
 class MetalRenderer {
