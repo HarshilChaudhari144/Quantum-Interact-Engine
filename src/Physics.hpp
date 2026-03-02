@@ -12,7 +12,13 @@ struct GaussianPrimitive {
     float d;     // Contraction coefficient
 };
 
-enum class ShellType { S = 0, Px = 1, Py = 2, Pz = 3 };
+// ShellType expanded to include d-orbitals (l=2)
+// Indices 4-8 represent the 5 components of the d-shell
+enum class ShellType { 
+    S = 0, 
+    Px = 1, Py = 2, Pz = 3,
+    Dxy = 4, Dyz = 5, Dzx = 6, Dx2y2 = 7, Dz2 = 8 
+};
 
 struct BasisFunction {
     simd_float3 center;
@@ -23,9 +29,9 @@ struct BasisFunction {
 
 // Data structure for the Metal Compute Shader (Aligned to 16 bytes)
 struct GPUBasisFunction {
-    simd_float4 center;     // .xyz = pos, .w = type
-    simd_float4 alphas;     // [0..2] = alphas, [3] = padding
-    simd_float4 coeffs;     // [0..2] = coeffs, [3] = padding
+    simd_float4 center;     // .xyz = position, .w = ShellType (cast to float)
+    simd_float4 alphas;     // [0..2] = exponents, [3] = padding/unused
+    simd_float4 coeffs;     // [0..2] = contraction coefficients, [3] = padding/unused
 };
 
 struct Atom {
@@ -52,17 +58,15 @@ public:
     // --- Lifecycle/Sync Flags ---
     uint32_t geometryVersion = 0;
     bool isRHFConverged = false;
-    int lastIterationCount = 0;   // New: Track how many steps were taken
-    float lastDeltaE = 0.0f;      // New: Track the final error margin
+    int lastIterationCount = 0;   
+    float lastDeltaE = 0.0f;      
 
     void addAtom(std::string element, simd_float3 pos);
     void updateAtomPosition(int index, simd_float3 newPos);
     void buildBasisSet(); 
     
-    // Physical Calculations
     void calculateNuclearRepulsion();
     
-    // Preparation for GPU
     std::vector<GPUBasisFunction> getGPUBasisData() const;
     int getTotalElectrons() const;
 

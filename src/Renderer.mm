@@ -15,7 +15,8 @@
 #include <iostream>
 
 static const int kMaxBuffersInFlight = 3;
-static const int kMaxBasisFunctions = 32; // Limit for SSBO/Constant buffer size
+static const int kMaxBasisFunctions = 64; 
+static const int kMaxPoints = 2000000; // Increased for smooth volumetric density
 
 struct RendererImpl {
     id<MTLDevice> device;
@@ -26,8 +27,10 @@ struct RendererImpl {
     id<MTLBuffer> pointBuffer; 
     
     id<MTLBuffer> uniformBuffers[kMaxBuffersInFlight];
-    id<MTLBuffer> basisBuffers[kMaxBuffersInFlight];
+    id<MTLBuffer> basisBuffers[kMaxBasisFunctions]; 
     id<MTLBuffer> matrixBuffers[kMaxBuffersInFlight];
+    
+    id<MTLBuffer> basisBufferPool[kMaxBuffersInFlight];
     
     dispatch_semaphore_t inFlightSemaphore;
     uint8_t currentBufferIndex = 0;
@@ -42,7 +45,6 @@ MetalRenderer::MetalRenderer(GLFWwindow* window) {
     out->commandQueue = [out->device newCommandQueue];
     out->inFlightSemaphore = dispatch_semaphore_create(kMaxBuffersInFlight);
     
-    // Setup Metal Layer on the GLFW window
     NSWindow *nswin = glfwGetCocoaWindow(window);
     out->metalLayer = [CAMetalLayer layer];
     out->metalLayer.device = out->device;
@@ -50,7 +52,6 @@ MetalRenderer::MetalRenderer(GLFWwindow* window) {
     nswin.contentView.layer = out->metalLayer;
     nswin.contentView.wantsLayer = YES;
 
-    // Load Shaders
     NSError *error = nil;
     std::string shaderPath = "Shaders.metal";
     std::ifstream t(shaderPath);
@@ -71,20 +72,25 @@ MetalRenderer::MetalRenderer(GLFWwindow* window) {
     pd.vertexFunction = [library newFunctionWithName:@"vertex_main"];
     pd.fragmentFunction = [library newFunctionWithName:@"fragment_main"];
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm; 
+    
+    // --- ENABLE ADDITIVE BLENDING FOR VOLUMETRIC GLOW ---
     pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
     pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorSourceAlpha;
     pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne; 
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    
     out->renderPSO = [out->device newRenderPipelineStateWithDescriptor:pd error:&error];
 
-    // Allocate resources for triple-buffering
     for(int i=0; i<kMaxBuffersInFlight; i++) {
         out->uniformBuffers[i] = [out->device newBufferWithLength:sizeof(GlobalUniforms) options:MTLResourceStorageModeShared];
-        out->basisBuffers[i] = [out->device newBufferWithLength:kMaxBasisFunctions * sizeof(GPUBasisFunction) options:MTLResourceStorageModeShared];
+        out->basisBufferPool[i] = [out->device newBufferWithLength:kMaxBasisFunctions * sizeof(GPUBasisFunction) options:MTLResourceStorageModeShared];
         out->matrixBuffers[i] = [out->device newBufferWithLength:kMaxBasisFunctions * kMaxBasisFunctions * sizeof(float) options:MTLResourceStorageModeShared];
     }
 
-    // Fixed-size point cloud buffer (500k particles)
-    out->pointBuffer = [out->device newBufferWithLength:500000 * sizeof(simd_float4) options:MTLResourceStorageModePrivate];
+    out->pointBuffer = [out->device newBufferWithLength:kMaxPoints * sizeof(simd_float4) options:MTLResourceStorageModePrivate];
     
     ImGui_ImplMetal_Init(out->device);
 }
@@ -99,27 +105,22 @@ MetalRenderer::~MetalRenderer() {
 void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) {
     RendererImpl* out = (RendererImpl*)impl;
     
-    // Barrier to prevent CPU from overwriting GPU-active buffers
     dispatch_semaphore_wait(out->inFlightSemaphore, DISPATCH_TIME_FOREVER);
     out->currentBufferIndex = (out->currentBufferIndex + 1) % kMaxBuffersInFlight;
 
-    // 1. Update Uniforms (includes new viewMode and selectedAO)
     memcpy(out->uniformBuffers[out->currentBufferIndex].contents, &uniforms, sizeof(GlobalUniforms));
     
-    // 2. Update Basis Data
     auto gpuBasis = mol.getGPUBasisData();
     if (!gpuBasis.empty()) {
         size_t copySize = std::min(gpuBasis.size(), (size_t)kMaxBasisFunctions) * sizeof(GPUBasisFunction);
-        memcpy(out->basisBuffers[out->currentBufferIndex].contents, gpuBasis.data(), copySize);
+        memcpy(out->basisBufferPool[out->currentBufferIndex].contents, gpuBasis.data(), copySize);
     }
     
-    // 3. Update Matrix Data (Only if needed for MO or Density modes)
     size_t N = mol.basisSet.size();
     if (N > 0 && N <= kMaxBasisFunctions && uniforms.viewMode != 2) {
         float* matrixPtr = (float*)out->matrixBuffers[out->currentBufferIndex].contents;
         const Eigen::MatrixXf& source = (uniforms.viewMode == 0) ? mol.coefficientMatrix : mol.densityMatrix;
         
-        // Linearize Eigen matrix for GPU indexing
         for(size_t i = 0; i < N; ++i) {
             for(size_t j = 0; j < N; ++j) {
                 matrixPtr[i * N + j] = source(i, j);
@@ -129,17 +130,15 @@ void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) 
 
     id<MTLCommandBuffer> commandBuffer = [out->commandQueue commandBuffer];
     
-    // --- Compute Pass: Generate Point Cloud ---
     id<MTLComputeCommandEncoder> computeEncoder = [commandBuffer computeCommandEncoder];
     [computeEncoder setComputePipelineState:out->computePSO];
     [computeEncoder setBuffer:out->pointBuffer offset:0 atIndex:0];
-    [computeEncoder setBuffer:out->basisBuffers[out->currentBufferIndex] offset:0 atIndex:1];
+    [computeEncoder setBuffer:out->basisBufferPool[out->currentBufferIndex] offset:0 atIndex:1];
     [computeEncoder setBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:2];
     [computeEncoder setBuffer:out->matrixBuffers[out->currentBufferIndex] offset:0 atIndex:3];
-    [computeEncoder dispatchThreads:MTLSizeMake(500000, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [computeEncoder dispatchThreads:MTLSizeMake(kMaxPoints, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [computeEncoder endEncoding];
 
-    // --- Render Pass: Draw Points and UI ---
     id<CAMetalDrawable> drawable = [out->metalLayer nextDrawable];
     if (!drawable) {
         dispatch_semaphore_signal(out->inFlightSemaphore);
@@ -158,7 +157,7 @@ void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) 
     [renderEncoder setRenderPipelineState:out->renderPSO];
     [renderEncoder setVertexBuffer:out->pointBuffer offset:0 atIndex:0];
     [renderEncoder setVertexBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:1];
-    [renderEncoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:500000];
+    [renderEncoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:kMaxPoints];
 
     ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), commandBuffer, renderEncoder);
     [renderEncoder endEncoding];

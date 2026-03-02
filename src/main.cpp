@@ -20,7 +20,7 @@ int currentViewMode = 1;   // 0: MO, 1: Density, 2: AO
 int currentTheory = 0;     // 0: EHT (Fast), 1: RHF (Accurate)
 GlobalUniforms uniforms;
 
-float cameraDistance = 15.0f;
+float cameraDistance = 5.0f;
 float cameraYaw = 0.0f;    // Fixed: Replaced simd_float2 with standard floats
 float cameraPitch = 0.0f;  // Fixed: Replaced simd_float2 with standard floats
 bool autoSolve = true;
@@ -159,8 +159,15 @@ int main() {
                 ImGui::SliderInt("MO Index", &selectedMOIdx, 0, std::max(0, maxIdx));
             } else if (currentViewMode == 2) {
                 ImGui::SliderInt("AO Index", &selectedAOIdx, 0, std::max(0, maxIdx));
-                if (maxIdx >= 0) {
-                    ImGui::Text("Orbital Type: %s", (mol.basisSet[selectedAOIdx].type == ShellType::S ? "S" : "P"));
+                if (maxIdx >= 0 && selectedAOIdx < mol.basisSet.size()) {
+                    // Map Enum to readable string
+                    const char* typeStr = "Unknown";
+                    ShellType st = mol.basisSet[selectedAOIdx].type;
+                    if (st == ShellType::S) typeStr = "S (Spherical)";
+                    else if (st <= ShellType::Pz) typeStr = "P (Lobed)";
+                    else typeStr = "D (Cloverleaf/Donut)";
+                    
+                    ImGui::Text("Orbital Type: %s", typeStr);
                 }
             }
             
@@ -171,7 +178,7 @@ int main() {
         }
 
         if (ImGui::CollapsingHeader("Camera & Interaction", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::SliderFloat("Zoom", &cameraDistance, 5.0f, 50.0f);
+            ImGui::SliderFloat("Zoom", &cameraDistance, -5.0f, 50.0f);
             ImGui::SliderFloat("Yaw", &cameraYaw, -M_PI, M_PI);
             ImGui::SliderFloat("Pitch", &cameraPitch, -M_PI * 0.5f, M_PI * 0.5f);
             
@@ -188,6 +195,8 @@ int main() {
             if (ImGui::Button("Add C")) mol.addAtom("C", {2,0,0});
             ImGui::SameLine();
             if (ImGui::Button("Add O")) mol.addAtom("O", {2,0,0});
+            ImGui::SameLine();
+            if (ImGui::Button("Add Kr")) mol.addAtom("Kr", {2,0,0}); // Added Krypton
 
             if (ImGui::Button("Clear Molecule")) {
                 mol.atoms.clear();
