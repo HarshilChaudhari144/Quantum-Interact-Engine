@@ -114,7 +114,15 @@ int main() {
     ImGui_ImplGlfw_InitForOther(window, true);
     MetalRenderer renderer(window);
 
-    mol.addAtom("C", simd_make_float3(0, 0, 0));
+    // mol.addAtom("C", simd_make_float3(0, 0, 0));
+    // mol.addAtom("C", simd_make_float3( 0.000f,  0.000f,  0.000f));
+    // mol.addAtom("H", simd_make_float3( 0.629f,  0.629f,  0.629f));
+    // mol.addAtom("H", simd_make_float3( 0.629f, -0.629f, -0.629f));
+    // mol.addAtom("H", simd_make_float3(-0.629f,  0.629f, -0.629f));
+    // mol.addAtom("H", simd_make_float3(-0.629f, -0.629f,  0.629f));
+    mol.addAtom("O", simd_make_float3( 0.0000f,  0.0000f,  0.0000f));
+    mol.addAtom("H", simd_make_float3( 0.0000f,  0.9584f,  0.0000f));
+    mol.addAtom("H", simd_make_float3( 0.9264f, -0.2403f,  0.0000f));
     solve_current_theory();
 
     while (!glfwWindowShouldClose(window)) {

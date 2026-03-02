@@ -3,9 +3,9 @@ using namespace metal;
 
 // Matches Physics.hpp GPUBasisFunction
 struct GPUBasisFunction {
-    float4 center;     // .xyz = position, .w = type (0:S, 1-3:P, 4-8:D)
+    float4 center;     // .xyz = position, .w = type
     float4 alphas;     // .xyz = 3 alpha primitives
-    float4 coeffs;     // .xyz = 3 contraction coefficients (d)
+    float4 coeffs;     // .xyz = 3 contraction coefficients
 };
 
 // Matches Renderer.hpp GlobalUniforms
@@ -23,7 +23,7 @@ struct GlobalUniforms {
     int viewMode;
     int clippingActive;
     float clippingZ;
-    float padding;
+    float resolutionScale; // Matches updated C++ struct
 };
 
 // --- PHYSICS ENGINE ---
@@ -68,7 +68,6 @@ struct VertexOut {
     float2 uv;
 };
 
-// Generates a full-screen triangle covering [-1, 1]
 vertex VertexOut vertex_main(uint vid [[vertex_id]]) {
     VertexOut out;
     float2 tex = float2((vid << 1) & 2, vid & 2);
@@ -77,12 +76,12 @@ vertex VertexOut vertex_main(uint vid [[vertex_id]]) {
     return out;
 }
 
+// PASS 1: Volumetric Raymarching (Calculates Quantum Data)
 fragment float4 fragment_main(VertexOut in [[stage_in]],
                                constant GlobalUniforms &uni  [[buffer(0)]],
                                constant GPUBasisFunction *bfs [[buffer(1)]],
                                constant float *matrixData     [[buffer(2)]]) 
 {
-    // 1. Ray Setup (Transform screen UV to World Space)
     float4 target_ndc = float4(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, 0.0, 1.0);
     float4 target_view = uni.invProj * target_ndc;
     target_view /= target_view.w;
@@ -90,19 +89,17 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
     float3 rayOrigin = uni.cameraPos.xyz;
     float3 rayDir = normalize((uni.invView * float4(target_view.xyz, 0.0)).xyz);
     
-    // 2. Marching Parameters
-    const int maxSteps = 110; //It was 110
+    const int maxSteps = 110; 
     const float stepSize = 0.15;
     float3 accumColor = float3(0.0);
     float accumAlpha = 0.0;
     
-    float t = 0.5; // Start distance
+    float t = 0.5; 
     
     for (int i = 0; i < maxSteps; i++) {
         float3 p = rayOrigin + rayDir * t;
         t += stepSize;
         
-        // Clipping Plane check
         if (uni.clippingActive != 0 && p.z > uni.clippingZ) continue;
 
         float val = 0.0;
@@ -133,19 +130,27 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
             stepColor = (val > 0) ? float3(0.0, 0.8, 1.0) : float3(1.0, 0.0, 0.8);
         }
 
-        // 3. Volumetric Integration
         float density = abs(val);
-        float opacity = saturate(density * 1.5); // Tune gain for gas thickness
+        float opacity = saturate(density * 1.5); 
         
         if (opacity > 0.001) {
-            // Front-to-back blending
             float weight = (1.0 - accumAlpha) * opacity;
             accumColor += stepColor * weight;
             accumAlpha += weight;
         }
 
-        if (accumAlpha >= 0.98) break; // Early exit if opaque
+        if (accumAlpha >= 0.98) break; 
     }
 
     return float4(accumColor, accumAlpha);
+}
+
+// PASS 2: Upscaling (Stretches the low-res result to full screen)
+fragment float4 upscale_fragment(VertexOut in [[stage_in]],
+                                 texture2d<float> lowResTexture [[texture(0)]]) 
+{
+    // Linear sampler for smooth cloud edges during upscaling
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    float4 color = lowResTexture.sample(s, in.uv);
+    return color;
 }

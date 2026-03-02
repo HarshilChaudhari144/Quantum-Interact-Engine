@@ -16,11 +16,15 @@
 
 static const int kMaxBuffersInFlight = 3;
 static const int kMaxBasisFunctions = 64; 
+static const float kInternalScale = 0.5f; // Set to 0.5 for Half-Res scaling
 
 struct RendererImpl {
     id<MTLDevice> device;
     id<MTLCommandQueue> commandQueue;
     id<MTLRenderPipelineState> renderPSO;
+    id<MTLRenderPipelineState> upscalePSO; // New pipeline for compositing
+    
+    id<MTLTexture> lowResTexture;         // Off-screen render target
     
     id<MTLBuffer> uniformBuffers[kMaxBuffersInFlight];
     id<MTLBuffer> matrixBuffers[kMaxBuffersInFlight];
@@ -60,19 +64,24 @@ MetalRenderer::MetalRenderer(GLFWwindow* window) {
         std::cerr << "Metal Shader Error: " << [[error localizedDescription] UTF8String] << std::endl;
     }
 
+    // 1. Raymarching Pipeline (Targets Low-Res Texture)
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [library newFunctionWithName:@"vertex_main"];
     pd.fragmentFunction = [library newFunctionWithName:@"fragment_main"];
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm; 
-    
-    // --- ENABLE STANDARD ALPHA BLENDING FOR VOLUMETRIC RAYMARCHING ---
     pd.colorAttachments[0].blendingEnabled = YES;
     pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
     pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorSourceAlpha;
-    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     
     out->renderPSO = [out->device newRenderPipelineStateWithDescriptor:pd error:&error];
+
+    // 2. Upscale/Blit Pipeline (Targets Full-Res Drawable)
+    MTLRenderPipelineDescriptor *upd = [MTLRenderPipelineDescriptor new];
+    upd.vertexFunction = [library newFunctionWithName:@"vertex_main"];
+    upd.fragmentFunction = [library newFunctionWithName:@"upscale_fragment"];
+    upd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    
+    out->upscalePSO = [out->device newRenderPipelineStateWithDescriptor:upd error:&error];
 
     for(int i=0; i<kMaxBuffersInFlight; i++) {
         out->uniformBuffers[i] = [out->device newBufferWithLength:sizeof(GlobalUniforms) options:MTLResourceStorageModeShared];
@@ -96,63 +105,78 @@ void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) 
     dispatch_semaphore_wait(out->inFlightSemaphore, DISPATCH_TIME_FOREVER);
     out->currentBufferIndex = (out->currentBufferIndex + 1) % kMaxBuffersInFlight;
 
-    // 1. Update Uniforms
-    memcpy(out->uniformBuffers[out->currentBufferIndex].contents, &uniforms, sizeof(GlobalUniforms));
+    // --- 1. Manage Low-Res Texture Lifecycle ---
+    CGSize layerSize = out->metalLayer.drawableSize;
+    uint32_t lowResW = (uint32_t)(layerSize.width * kInternalScale);
+    uint32_t lowResH = (uint32_t)(layerSize.height * kInternalScale);
     
-    // 2. Update Basis Data
+    if (!out->lowResTexture || out->lowResTexture.width != lowResW || out->lowResTexture.height != lowResH) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm 
+                                                                                      width:std::max(1u, lowResW) 
+                                                                                     height:std::max(1u, lowResH) 
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        out->lowResTexture = [out->device newTextureWithDescriptor:td];
+    }
+
+    // --- 2. Update Data Buffers ---
+    GlobalUniforms updatedUniforms = uniforms;
+    updatedUniforms.resolutionScale = kInternalScale;
+    memcpy(out->uniformBuffers[out->currentBufferIndex].contents, &updatedUniforms, sizeof(GlobalUniforms));
+    
     auto gpuBasis = mol.getGPUBasisData();
     if (!gpuBasis.empty()) {
         size_t copySize = std::min(gpuBasis.size(), (size_t)kMaxBasisFunctions) * sizeof(GPUBasisFunction);
         memcpy(out->basisBufferPool[out->currentBufferIndex].contents, gpuBasis.data(), copySize);
     }
     
-    // 3. Update Matrix Data
     size_t N = mol.basisSet.size();
     if (N > 0 && N <= kMaxBasisFunctions && uniforms.viewMode != 2) {
         float* matrixPtr = (float*)out->matrixBuffers[out->currentBufferIndex].contents;
         const Eigen::MatrixXf& source = (uniforms.viewMode == 0) ? mol.coefficientMatrix : mol.densityMatrix;
-        
-        for(size_t i = 0; i < N; ++i) {
-            for(size_t j = 0; j < N; ++j) {
+        for(size_t i = 0; i < N; ++i)
+            for(size_t j = 0; j < N; ++j)
                 matrixPtr[i * N + j] = source(i, j);
-            }
-        }
     }
 
     id<MTLCommandBuffer> commandBuffer = [out->commandQueue commandBuffer];
-    
-    // Compute encoder is removed as point generation is no longer required.
-
     id<CAMetalDrawable> drawable = [out->metalLayer nextDrawable];
     if (!drawable) {
         dispatch_semaphore_signal(out->inFlightSemaphore);
         return;
     }
 
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    rpd.colorAttachments[0].texture = drawable.texture;
-    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.03, 1.0); 
-    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    // --- PASS 1: Volumetric Raymarching (Low-Res) ---
+    MTLRenderPassDescriptor *lowResRPD = [MTLRenderPassDescriptor renderPassDescriptor];
+    lowResRPD.colorAttachments[0].texture = out->lowResTexture;
+    lowResRPD.colorAttachments[0].loadAction = MTLLoadActionClear;
+    lowResRPD.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.03, 1.0); 
+    lowResRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-    ImGui_ImplMetal_NewFrame(rpd); 
+    id<MTLRenderCommandEncoder> volumeEncoder = [commandBuffer renderCommandEncoderWithDescriptor:lowResRPD];
+    [volumeEncoder setRenderPipelineState:out->renderPSO];
+    [volumeEncoder setFragmentBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:0];
+    [volumeEncoder setFragmentBuffer:out->basisBufferPool[out->currentBufferIndex] offset:0 atIndex:1];
+    [volumeEncoder setFragmentBuffer:out->matrixBuffers[out->currentBufferIndex] offset:0 atIndex:2];
+    [volumeEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [volumeEncoder endEncoding];
 
-    id<MTLRenderCommandEncoder> renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:rpd];
-    [renderEncoder setRenderPipelineState:out->renderPSO];
-    
-    // Vertex Stage: Pass uniforms for quad generation
-    [renderEncoder setVertexBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:1];
-    
-    // Fragment Stage: Pass all quantum data required for Procedural Raymarching
-    [renderEncoder setFragmentBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:0];
-    [renderEncoder setFragmentBuffer:out->basisBufferPool[out->currentBufferIndex] offset:0 atIndex:1];
-    [renderEncoder setFragmentBuffer:out->matrixBuffers[out->currentBufferIndex] offset:0 atIndex:2];
-    
-    // Draw 3 vertices of a full-screen triangle
-    [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    // --- PASS 2: Upscale and UI (Full-Res) ---
+    MTLRenderPassDescriptor *fullResRPD = [MTLRenderPassDescriptor renderPassDescriptor];
+    fullResRPD.colorAttachments[0].texture = drawable.texture;
+    fullResRPD.colorAttachments[0].loadAction = MTLLoadActionClear;
+    fullResRPD.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    fullResRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-    ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), commandBuffer, renderEncoder);
-    [renderEncoder endEncoding];
+    ImGui_ImplMetal_NewFrame(fullResRPD); 
+
+    id<MTLRenderCommandEncoder> finalEncoder = [commandBuffer renderCommandEncoderWithDescriptor:fullResRPD];
+    [finalEncoder setRenderPipelineState:out->upscalePSO];
+    [finalEncoder setFragmentTexture:out->lowResTexture atIndex:0];
+    [finalEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), commandBuffer, finalEncoder);
+    [finalEncoder endEncoding];
 
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         dispatch_semaphore_signal(out->inFlightSemaphore);

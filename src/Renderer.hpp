@@ -23,7 +23,7 @@ struct GlobalUniforms {
     int viewMode;      // 0: MO, 1: Density, 2: AO
     int clippingActive;
     float clippingZ;
-    float padding;     // Explicit padding to keep struct size multiple of 16
+    float resolutionScale; // Controls the internal render resolution relative to window
 };
 
 class MetalRenderer {
