@@ -11,38 +11,20 @@ struct GPUBasisFunction {
 // Matches Renderer.hpp GlobalUniforms
 struct GlobalUniforms {
     float4x4 mvp;
+    float4x4 invView;
+    float4x4 invProj;
+    float4 cameraPos;
+    
     float time;
     int basisCount;
     int selectedMO;
     int selectedAO;    
-    int viewMode;      // 0: MO, 1: Density, 2: AO
+    
+    int viewMode;
     int clippingActive;
     float clippingZ;
+    float padding;
 };
-
-// --- RANDOMNESS ENGINE (PCG) ---
-uint pcg_hash(uint seed) {
-    uint state = seed * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-float3 get_random_in_sphere(uint seed) {
-    uint h1 = pcg_hash(seed);
-    uint h2 = pcg_hash(seed + 12345u);
-    uint h3 = pcg_hash(seed + 67890u);
-    
-    float theta = (float(h1) / 4294967295.0) * 2.0 * M_PI_F;
-    float cosPhi = (float(h2) / 4294967295.0) * 2.0 - 1.0;
-    float sinPhi = sqrt(max(0.0, 1.0 - cosPhi * cosPhi));
-    
-    float u = float(h3) / 4294967295.0;
-    float radius = 12.0 * pow(u, 0.4); 
-    
-    return float3(radius * sinPhi * cos(theta), 
-                  radius * sinPhi * sin(theta), 
-                  radius * cosPhi);
-}
 
 // --- PHYSICS ENGINE ---
 
@@ -79,89 +61,91 @@ float evaluate_phi(float3 p, GPUBasisFunction bf) {
     return phi;
 }
 
-// --- COMPUTE KERNEL ---
-
-kernel void compute_points(device float4 *vertices         [[buffer(0)]],
-                           constant GPUBasisFunction *bfs  [[buffer(1)]],
-                           constant GlobalUniforms &uni    [[buffer(2)]],
-                           device float *matrixData        [[buffer(3)]],
-                           uint id [[thread_position_in_grid]]) 
-{
-    uint seed = id + uint(uni.time * 1000.0);
-    float3 worldP = get_random_in_sphere(seed);
-    float val = 0.0;
-
-    if (uni.viewMode == 0) {
-        for (int mu = 0; mu < uni.basisCount; mu++) {
-            val += matrixData[mu * uni.basisCount + uni.selectedMO] * evaluate_phi(worldP, bfs[mu]);
-        }
-    } 
-    else if (uni.viewMode == 1) {
-        for (int mu = 0; mu < uni.basisCount; mu++) {
-            float phi_mu = evaluate_phi(worldP, bfs[mu]);
-            for (int nu = 0; nu < uni.basisCount; nu++) {
-                val += matrixData[mu * uni.basisCount + nu] * phi_mu * evaluate_phi(worldP, bfs[nu]);
-            }
-        }
-    }
-    else if (uni.viewMode == 2) {
-        if (uni.selectedAO < uni.basisCount) {
-            val = evaluate_phi(worldP, bfs[uni.selectedAO]);
-        }
-    }
-
-    vertices[id] = float4(worldP, val);
-}
-
 // --- RENDER PIPELINE ---
 
 struct VertexOut {
     float4 pos [[position]];
-    float point_size [[point_size]];
-    float4 color;
-    float val;
+    float2 uv;
 };
 
-vertex VertexOut vertex_main(const device float4 *pts [[buffer(0)]],
-                             constant GlobalUniforms &uni [[buffer(1)]],
-                             uint vid [[vertex_id]]) {
+// Generates a full-screen triangle covering [-1, 1]
+vertex VertexOut vertex_main(uint vid [[vertex_id]]) {
     VertexOut out;
-    float4 data = pts[vid];
-    out.val = data.w;
-
-    float threshold = (uni.viewMode == 1) ? 0.005 : 0.001;
-    
-    if (abs(out.val) < threshold || (uni.clippingActive != 0 && data.z > uni.clippingZ)) {
-        out.pos = float4(2.0, 2.0, 2.0, 1.0); 
-        return out;
-    }
-
-    out.pos = uni.mvp * float4(data.xyz, 1.0);
-    
-    // Dynamic size: Points grow larger in dense areas to fill volume
-    float density = abs(out.val);
-    out.point_size = (uni.viewMode == 1) ? 6.0 : 8.0 + clamp(density * 30.0, 0.0, 20.0);
-
-    if (uni.viewMode == 0 || uni.viewMode == 2) {
-        if (out.val > 0.0) out.color = float4(0.0, 0.8, 1.0, 1.0); 
-        else               out.color = float4(1.0, 0.0, 0.8, 1.0); 
-    } else {
-        out.color = float4(0.85, 0.95, 1.0, 1.0);
-    }
-    
+    float2 tex = float2((vid << 1) & 2, vid & 2);
+    out.pos = float4(tex * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = tex;
     return out;
 }
 
-fragment float4 fragment_main(VertexOut in [[stage_in]], float2 uv [[point_coord]]) {
-    float dist = length(uv - 0.5);
+fragment float4 fragment_main(VertexOut in [[stage_in]],
+                               constant GlobalUniforms &uni  [[buffer(0)]],
+                               constant GPUBasisFunction *bfs [[buffer(1)]],
+                               constant float *matrixData     [[buffer(2)]]) 
+{
+    // 1. Ray Setup (Transform screen UV to World Space)
+    float4 target_ndc = float4(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, 0.0, 1.0);
+    float4 target_view = uni.invProj * target_ndc;
+    target_view /= target_view.w;
     
-    // Soft radial splat: quadratic falloff creates a smooth volumetric glow
-    float falloff = saturate(1.0 - dist * 2.0);
-    falloff = pow(falloff, 2.0);
+    float3 rayOrigin = uni.cameraPos.xyz;
+    float3 rayDir = normalize((uni.invView * float4(target_view.xyz, 0.0)).xyz);
     
-    // Link luminous intensity to local density
-    // Low alpha ensures many splats can stack without immediately hitting pure white
-    float intensity = clamp(abs(in.val) * 0.15, 0.005, 0.12);
+    // 2. Marching Parameters
+    const int maxSteps = 110; //It was 110
+    const float stepSize = 0.15;
+    float3 accumColor = float3(0.0);
+    float accumAlpha = 0.0;
     
-    return float4(in.color.rgb, falloff * intensity);
+    float t = 0.5; // Start distance
+    
+    for (int i = 0; i < maxSteps; i++) {
+        float3 p = rayOrigin + rayDir * t;
+        t += stepSize;
+        
+        // Clipping Plane check
+        if (uni.clippingActive != 0 && p.z > uni.clippingZ) continue;
+
+        float val = 0.0;
+        float3 stepColor = float3(0.0);
+
+        if (uni.viewMode == 0) { // MO Mode
+            for (int mu = 0; mu < uni.basisCount; mu++) {
+                val += matrixData[mu * uni.basisCount + uni.selectedMO] * evaluate_phi(p, bfs[mu]);
+            }
+            stepColor = (val > 0) ? float3(0.0, 0.8, 1.0) : float3(1.0, 0.0, 0.8);
+        } 
+        else if (uni.viewMode == 1) { // Density Mode
+            float phis[64];
+            int limit = min(uni.basisCount, 64);
+            for(int mu=0; mu<limit; mu++) phis[mu] = evaluate_phi(p, bfs[mu]);
+            
+            for (int mu = 0; mu < limit; mu++) {
+                for (int nu = 0; nu < limit; nu++) {
+                    val += matrixData[mu * uni.basisCount + nu] * phis[mu] * phis[nu];
+                }
+            }
+            stepColor = float3(0.85, 0.95, 1.0);
+        }
+        else if (uni.viewMode == 2) { // AO Mode
+            if (uni.selectedAO < uni.basisCount) {
+                val = evaluate_phi(p, bfs[uni.selectedAO]);
+            }
+            stepColor = (val > 0) ? float3(0.0, 0.8, 1.0) : float3(1.0, 0.0, 0.8);
+        }
+
+        // 3. Volumetric Integration
+        float density = abs(val);
+        float opacity = saturate(density * 1.5); // Tune gain for gas thickness
+        
+        if (opacity > 0.001) {
+            // Front-to-back blending
+            float weight = (1.0 - accumAlpha) * opacity;
+            accumColor += stepColor * weight;
+            accumAlpha += weight;
+        }
+
+        if (accumAlpha >= 0.98) break; // Early exit if opaque
+    }
+
+    return float4(accumColor, accumAlpha);
 }

@@ -10,15 +10,20 @@ struct GLFWwindow;
 // GlobalUniforms: Must match Shaders.metal exactly
 // Aligned to 16-byte boundaries for Metal compatibility
 struct GlobalUniforms {
-    simd_float4x4 mvp;
+    simd_float4x4 mvp;      // Traditional model-view-projection
+    simd_float4x4 invView;  // Required for Raymarching (World space ray setup)
+    simd_float4x4 invProj;  // Required for Raymarching (Screen to View setup)
+    simd_float4 cameraPos;  // World-space camera position (.xyz)
+    
     float time;
     int basisCount;
-    int selectedMO;      // MO index (Column in C matrix)
-    int selectedAO;      // NEW: AO index (Specific basis function)
-    int viewMode;        // 0: MO, 1: Density, 2: Atomic Orbital (AO)
+    int selectedMO;
+    int selectedAO;    
+    
+    int viewMode;      // 0: MO, 1: Density, 2: AO
     int clippingActive;
     float clippingZ;
-    float padding[2];    // Explicit padding for alignment
+    float padding;     // Explicit padding to keep struct size multiple of 16
 };
 
 class MetalRenderer {

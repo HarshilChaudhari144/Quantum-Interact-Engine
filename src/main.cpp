@@ -21,8 +21,8 @@ int currentTheory = 0;     // 0: EHT (Fast), 1: RHF (Accurate)
 GlobalUniforms uniforms;
 
 float cameraDistance = 5.0f;
-float cameraYaw = 0.0f;    // Fixed: Replaced simd_float2 with standard floats
-float cameraPitch = 0.0f;  // Fixed: Replaced simd_float2 with standard floats
+float cameraYaw = 0.0f;    
+float cameraPitch = 0.0f;  
 bool autoSolve = true;
 
 // --- Math Helpers ---
@@ -99,7 +99,7 @@ int main() {
     if (!glfwInit()) return -1;
 
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    GLFWwindow* window = glfwCreateWindow(1280, 720, "QuantumInteract Engine v1.1", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1280, 720, "QuantumInteract Engine v1.2", nullptr, nullptr);
     if (!window) return -1;
 
     IMGUI_CHECKVERSION();
@@ -159,8 +159,7 @@ int main() {
                 ImGui::SliderInt("MO Index", &selectedMOIdx, 0, std::max(0, maxIdx));
             } else if (currentViewMode == 2) {
                 ImGui::SliderInt("AO Index", &selectedAOIdx, 0, std::max(0, maxIdx));
-                if (maxIdx >= 0 && selectedAOIdx < mol.basisSet.size()) {
-                    // Map Enum to readable string
+                if (maxIdx >= 0 && selectedAOIdx < (int)mol.basisSet.size()) {
                     const char* typeStr = "Unknown";
                     ShellType st = mol.basisSet[selectedAOIdx].type;
                     if (st == ShellType::S) typeStr = "S (Spherical)";
@@ -196,7 +195,7 @@ int main() {
             ImGui::SameLine();
             if (ImGui::Button("Add O")) mol.addAtom("O", {2,0,0});
             ImGui::SameLine();
-            if (ImGui::Button("Add Kr")) mol.addAtom("Kr", {2,0,0}); // Added Krypton
+            if (ImGui::Button("Add Kr")) mol.addAtom("Kr", {2,0,0}); 
 
             if (ImGui::Button("Clear Molecule")) {
                 mol.atoms.clear();
@@ -214,7 +213,17 @@ int main() {
         simd_float4x4 proj = make_perspective(45.0f * (M_PI / 180.0f), aspect, 0.1f, 100.0f);
         simd_float4x4 view = make_view_matrix(cameraDistance, cameraYaw, cameraPitch);
 
+        // --- UPDATED RAYMARCHING UNIFORMS ---
         uniforms.mvp = simd_mul(proj, view);
+        uniforms.invView = simd_inverse(view);
+        uniforms.invProj = simd_inverse(proj);
+        
+        // Extract camera position from inverse view matrix (Column 3)
+        uniforms.cameraPos = simd_make_float4(uniforms.invView.columns[3].x, 
+                                             uniforms.invView.columns[3].y, 
+                                             uniforms.invView.columns[3].z, 
+                                             1.0f);
+
         uniforms.time = (float)glfwGetTime();
         uniforms.basisCount = (int)mol.basisSet.size();
         uniforms.selectedMO = selectedMOIdx;
