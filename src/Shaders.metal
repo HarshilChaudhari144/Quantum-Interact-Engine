@@ -8,7 +8,7 @@ struct GPUBasisFunction {
     float4 coeffs;     // .xyz = 3 contraction coefficients
 };
 
-// Matches Renderer.hpp GlobalUniforms (272 bytes, 16-byte aligned)
+// Matches Renderer.hpp GlobalUniforms (272 bytes)
 struct GlobalUniforms {
     float4x4 mvp;
     float4x4 invView;
@@ -29,7 +29,7 @@ struct GlobalUniforms {
     float4 gridMax;
 };
 
-// --- PHYSICS UTILITIES (Used by Compute Kernel) ---
+// --- PHYSICS UTILITIES ---
 
 float get_norm(float alpha, int type) {
     float s_norm = pow(2.0 * alpha / 3.14159265, 0.75);
@@ -49,7 +49,7 @@ float evaluate_phi(float3 p, GPUBasisFunction bf) {
         phi += bf.coeffs[i] * get_norm(bf.alphas[i], type) * exp(-bf.alphas[i] * r2);
     }
     
-    if (type == 0); // S
+    if (type == 0); 
     else if (type == 1) phi *= r_vec.x;
     else if (type == 2) phi *= r_vec.y;
     else if (type == 3) phi *= r_vec.z;
@@ -73,30 +73,30 @@ kernel void voxelize_comp(uint3 tid [[thread_position_in_grid]],
     uint3 res = uint3(voxelTex.get_width(), voxelTex.get_height(), voxelTex.get_depth());
     if (tid.x >= res.x || tid.y >= res.y || tid.z >= res.z) return;
 
-    // Map thread ID to world space position
     float3 uvw = float3(tid) / float3(res - 1);
     float3 p = mix(uni.gridMin.xyz, uni.gridMax.xyz, uvw);
 
     float val = 0.0;
+    int N = uni.basisCount;
 
-    if (uni.viewMode == 0) { // MO Mode
-        for (int mu = 0; mu < uni.basisCount; mu++) {
-            val += matrixData[mu * uni.basisCount + uni.selectedMO] * evaluate_phi(p, bfs[mu]);
+    if (uni.viewMode == 0) { // MO Mode (Visualizing Alpha set)
+        for (int mu = 0; mu < N; mu++) {
+            val += matrixData[mu * N + uni.selectedMO] * evaluate_phi(p, bfs[mu]);
         }
     } 
-    else if (uni.viewMode == 1) { // Total Density Mode
+    else if (uni.viewMode == 1) { // Total Density Mode (P_alpha + P_beta sum)
         float phis[64];
-        int limit = min(uni.basisCount, 64);
+        int limit = min(N, 64);
         for(int mu=0; mu<limit; mu++) phis[mu] = evaluate_phi(p, bfs[mu]);
         
         for (int mu = 0; mu < limit; mu++) {
             for (int nu = 0; nu < limit; nu++) {
-                val += matrixData[mu * uni.basisCount + nu] * phis[mu] * phis[nu];
+                val += matrixData[mu * N + nu] * phis[mu] * phis[nu];
             }
         }
     }
     else if (uni.viewMode == 2) { // AO Mode
-        if (uni.selectedAO < uni.basisCount) {
+        if (uni.selectedAO < N) {
             val = evaluate_phi(p, bfs[uni.selectedAO]);
         }
     }
@@ -119,7 +119,6 @@ vertex VertexOut vertex_main(uint vid [[vertex_id]]) {
     return out;
 }
 
-// PASS 1: Volumetric Raymarching (Using 3D Voxel Texture)
 fragment float4 fragment_main(VertexOut in [[stage_in]],
                                constant GlobalUniforms &uni [[buffer(0)]],
                                texture3d<float> voxelTexture [[texture(0)]]) 
@@ -132,7 +131,7 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
     float3 rayDir = normalize((uni.invView * float4(target_view.xyz, 0.0)).xyz);
     
     const int maxSteps = 128; 
-    const float stepSize = 0.12;
+    const float stepSize = 0.18; // Adjusted for larger grid
     float3 accumColor = float3(0.0);
     float accumAlpha = 0.0;
     
@@ -145,16 +144,24 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
         
         if (uni.clippingActive != 0 && p.z > uni.clippingZ) continue;
 
-        // Transform world point 'p' to [0, 1] texture space
         float3 uvw = (p - uni.gridMin.xyz) / (uni.gridMax.xyz - uni.gridMin.xyz);
         
-        // Fast hardware-accelerated 3D lookup
+        // Boundary Check
+        if (any(uvw < 0.0) || any(uvw > 1.0)) {
+            if (t > 15.0) break; 
+            continue;
+        }
+
         float val = voxelTexture.sample(s, uvw).r;
         
         float3 stepColor = (uni.viewMode == 1) ? float3(0.85, 0.95, 1.0) : 
                           ((val > 0) ? float3(0.0, 0.8, 1.0) : float3(1.0, 0.0, 0.8));
 
-        float density = abs(val);
+        // Soft Edge Fade: Forces density to zero near the voxel box walls
+        float3 edgeDist = min(uvw, 1.0 - uvw);
+        float edgeFade = smoothstep(0.0, 0.08, min(edgeDist.x, min(edgeDist.y, edgeDist.z)));
+
+        float density = abs(val) * edgeFade;
         float opacity = saturate(density * 1.8); 
         
         if (opacity > 0.001) {
@@ -164,16 +171,11 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
         }
 
         if (accumAlpha >= 0.98) break; 
-        // Boundary check: exit if ray leaves the voxel grid volume
-        if (any(uvw < 0.0) || any(uvw > 1.0)) {
-            if (t > 5.0) break; 
-        }
     }
 
     return float4(accumColor, accumAlpha);
 }
 
-// PASS 2: Bilinear Upscaling
 fragment float4 upscale_fragment(VertexOut in [[stage_in]],
                                  texture2d<float> lowResTexture [[texture(0)]]) 
 {

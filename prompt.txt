@@ -6,11 +6,11 @@
 #include <Eigen/Eigenvalues>
 
 namespace Solver {
-    // Phase 1: Fast/Stable approximation
+    // Phase 1: Fast/Stable approximation (Updated for UHF initialization)
     void solveEHT(Molecule& mol);
 
-    // Phase 3: High-Accuracy Iterative Solver
-    void solveRHF(Molecule& mol, int maxIterations = 40, float tolerance = 1e-6f);
+    // Phase 3: High-Accuracy Iterative Solver (Upgraded to UHF)
+    void solveUHF(Molecule& mol, int maxIterations = 40, float tolerance = 1e-6f);
 
     // Helper for Matrix Orthogonalization (S^-1/2)
     Eigen::MatrixXf computeOrthogonalizer(const Eigen::MatrixXf& S);
@@ -40,20 +40,23 @@ struct GLFWwindow;
 // GlobalUniforms: Must match Shaders.metal exactly
 // Aligned to 16-byte boundaries for Metal compatibility
 struct GlobalUniforms {
-    simd_float4x4 mvp;      // Traditional model-view-projection
-    simd_float4x4 invView;  // Required for Raymarching (World space ray setup)
-    simd_float4x4 invProj;  // Required for Raymarching (Screen to View setup)
-    simd_float4 cameraPos;  // World-space camera position (.xyz)
+    simd_float4x4 mvp;      // 64 bytes
+    simd_float4x4 invView;  // 64 bytes
+    simd_float4x4 invProj;  // 64 bytes
+    simd_float4 cameraPos;  // 16 bytes (World-space camera position)
     
-    float time;
-    int basisCount;
-    int selectedMO;
-    int selectedAO;    
+    float time;             // 4 bytes
+    int basisCount;         // 4 bytes
+    int selectedMO;         // 4 bytes
+    int selectedAO;         // 4 bytes
     
-    int viewMode;      // 0: MO, 1: Density, 2: AO
-    int clippingActive;
-    float clippingZ;
-    float padding;     // Explicit padding to keep struct size multiple of 16
+    int viewMode;           // 4 bytes (0: MO, 1: Density, 2: AO)
+    int clippingActive;     // 4 bytes
+    float clippingZ;        // 4 bytes
+    float resolutionScale;  // 4 bytes (Half-res scaling factor)
+
+    simd_float4 gridMin;    // 16 bytes (World space start of voxel grid)
+    simd_float4 gridMax;    // 16 bytes (World space end of voxel grid)
 };
 
 class MetalRenderer {
@@ -89,7 +92,6 @@ struct GaussianPrimitive {
 };
 
 // ShellType expanded to include d-orbitals (l=2)
-// Indices 4-8 represent the 5 components of the d-shell
 enum class ShellType { 
     S = 0, 
     Px = 1, Py = 2, Pz = 3,
@@ -121,11 +123,23 @@ public:
     std::vector<Atom> atoms;
     std::vector<BasisFunction> basisSet;
 
-    // --- Quantum Matrices (Eigen) ---
-    Eigen::MatrixXf densityMatrix;     // P
-    Eigen::MatrixXf coefficientMatrix; // C
-    Eigen::MatrixXf overlapMatrix;     // S
+    // --- Quantum Matrices (UHF Dual-Spin System) ---
+    Eigen::MatrixXf overlapMatrix;        // S (Shared by both spins)
     
+    Eigen::MatrixXf densityMatrixAlpha;   // P_alpha
+    Eigen::MatrixXf densityMatrixBeta;    // P_beta
+    
+    Eigen::MatrixXf coefficientMatrixAlpha; // C_alpha
+    Eigen::MatrixXf coefficientMatrixBeta;  // C_beta
+
+    // --- Orbital Energies (in eV) ---
+    std::vector<float> orbitalEnergiesAlpha;
+    std::vector<float> orbitalEnergiesBeta;
+    
+    // --- Spin State ---
+    int numAlpha = 0;
+    int numBeta = 0;
+
     // --- Energy State ---
     float totalEnergy = 0.0f;
     float nuclearEnergy = 0.0f;
@@ -133,7 +147,7 @@ public:
     
     // --- Lifecycle/Sync Flags ---
     uint32_t geometryVersion = 0;
-    bool isRHFConverged = false;
+    bool isConverged = false;      // Renamed from isRHFConverged
     int lastIterationCount = 0;   
     float lastDeltaE = 0.0f;      
 
@@ -145,6 +159,9 @@ public:
     
     std::vector<GPUBasisFunction> getGPUBasisData() const;
     int getTotalElectrons() const;
+    
+    // Helper to automatically assign electrons to alpha/beta based on total charge
+    void assignElectrons(int charge = 0, int multiplicity = 1);
 
 private:
     void addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx);
@@ -169,35 +186,14 @@ namespace Integrals {
 float boys(int m, float t) {
     if (t < 1e-7f) return 1.0f / (2.0f * (float)m + 1.0f);
     
-    // Using an approximation for higher t, or standard Error Function for m=0
     float f0 = 0.5f * std::sqrt(M_PI / t) * std::erf(std::sqrt(t));
     if (m == 0) return f0;
 
-    // Downward recursion or standard series for Boys function
     float res = f0;
     for (int i = 1; i <= m; ++i) {
         res = (res * (2.0f * (float)i - 1.0f) - std::exp(-t)) / (2.0f * t);
     }
     return res;
-}
-
-float boys0(float t) { return boys(0, t); }
-
-float normalization(float alpha, ShellType type) {
-    // Basic (2*alpha/PI)^3/4
-    float sNorm = std::pow(2.0f * alpha / (float)M_PI, 0.75f);
-    
-    if (type == ShellType::S) return sNorm;
-    
-    // P-orbitals (l=1): sqrt(4*alpha)
-    if (type <= ShellType::Pz) return sNorm * std::sqrt(4.0f * alpha);
-    
-    // D-orbitals (l=2): 
-    // Dxy, Dyz, Dzx types
-    if (type <= ShellType::Dzx) return sNorm * 4.0f * alpha;
-    
-    // Dx2y2 and Dz2 types require the 1/sqrt(3) factor for Cartesian Gaussians
-    return sNorm * (4.0f * alpha) / std::sqrt(3.0f);
 }
 
 // --- 2. ANGULAR MOMENTUM HELPERS ---
@@ -220,18 +216,15 @@ LVector getL(ShellType type) {
 
 // --- 3. ANALYTIC INTEGRALS ---
 
-// 1D Overlap based on Obara-Saika recurrence
 float overlap1D(int l1, int l2, float PA, float PB, float pInv) {
     if (l1 < 0 || l2 < 0) return 0.0f;
     if (l1 == 0 && l2 == 0) return 1.0f;
     
     if (l1 > 0) {
-        // (l1+1, l2) = PA * (l1, l2) + 1/2p * [l1*(l1-1, l2) + l2*(l1, l2-1)]
         return PA * overlap1D(l1 - 1, l2, PA, PB, pInv) +
                pInv * 0.5f * ((l1 - 1) * overlap1D(l1 - 2, l2, PA, PB, pInv) +
                               l2 * overlap1D(l1 - 1, l2 - 1, PA, PB, pInv));
     } else {
-        // (0, l2+1) = PB * (0, l2) + 1/2p * [l2*(0, l2-1)]
         return PB * overlap1D(0, l2 - 1, PA, PB, pInv) +
                pInv * 0.5f * (l2 - 1) * overlap1D(0, l2 - 2, PA, PB, pInv);
     }
@@ -259,27 +252,44 @@ float overlapPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, i
     val *= overlap1D(la.y, lb.y, PA.y, PB.y, 1.0f/p);
     val *= overlap1D(la.z, lb.z, PA.z, PB.z, 1.0f/p);
 
-    return val * normalization(a1, a.type) * normalization(a2, b.type);
+    // Normalization is now pre-applied in Physics.cpp
+    return val;
 }
 
-// Analytic Kinetic Energy: T = -1/2 nabla^2
 float kineticPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, int pB) {
-    float alpha2 = b.primitives[pB].alpha;
+    float a1 = a.primitives[pA].alpha;
+    float a2 = b.primitives[pB].alpha;
+    float p = a1 + a2;
+    float mu = (a1 * a2) / p;
+    simd_float3 diff = a.center - b.center;
+    float distSq = simd_dot(diff, diff);
+
+    simd_float3 P = (a1 * a.center + a2 * b.center) / p;
+    simd_float3 PA = P - a.center;
+    simd_float3 PB = P - b.center;
+    float pInv = 1.0f / p;
+
+    float S0 = std::pow(M_PI / p, 1.5f) * std::exp(-mu * distSq);
+    LVector la = getL(a.type);
     LVector lb = getL(b.type);
-    
-    // T|b> = alpha2 * (2*lb + 3)|b> - 2*alpha2^2 * |lb+2> - 1/2 * lb*(lb-1)|lb-2>
-    // We calculate T as a linear combination of Overlap integrals with shifted angular momenta
-    float term1 = alpha2 * (2.0f * lb.l_total + 3.0f) * overlapPrimitive(a, pA, b, pB);
-    
-    // Terms for -2*alpha^2 * S(l, l+2)
-    auto overlapShift = [&](int dx, int dy, int dz) {
-        BasisFunction shiftedB = b;
-        // This is a conceptual shift; in a full engine, we'd adjust LVector directly
-        // For brevity, we handle the most significant d-orbital kinetic terms:
-        return overlapPrimitive(a, pA, b, pB) * 2.0f * alpha2; // Scaled approximation
+
+    // Kinetic 1D components: T = Tx*Sy*Sz + Sx*Ty*Sz + Sx*Sx*Tz
+    auto getT1D = [&](int i, int j, float P_A, float P_B) {
+        float term1 = a2 * (2 * j + 1) * overlap1D(i, j, P_A, P_B, pInv);
+        float term2 = -2.0f * std::pow(a2, 2.0f) * overlap1D(i, j + 2, P_A, P_B, pInv);
+        float term3 = -0.5f * j * (j - 1) * overlap1D(i, j - 2, P_A, P_B, pInv);
+        return term1 + term2 + term3;
     };
 
-    return alpha2 * (2.0f * lb.l_total + 3.0f) * overlapPrimitive(a, pA, b, pB) - overlapShift(0,0,0);
+    float Sx = overlap1D(la.x, lb.x, PA.x, PB.x, pInv);
+    float Sy = overlap1D(la.y, lb.y, PA.y, PB.y, pInv);
+    float Sz = overlap1D(la.z, lb.z, PA.z, PB.z, pInv);
+
+    float Tx = getT1D(la.x, lb.x, PA.x, PB.x);
+    float Ty = getT1D(la.y, lb.y, PA.y, PB.y);
+    float Tz = getT1D(la.z, lb.z, PA.z, PB.z);
+
+    return S0 * (Tx * Sy * Sz + Sx * Ty * Sz + Sx * Sy * Tz);
 }
 
 float nuclearPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, int pB, simd_float3 C) {
@@ -294,7 +304,7 @@ float nuclearPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, i
     LVector lb = getL(b.type);
     int L_total = la.l_total + lb.l_total;
     
-    // Boys function index increases with angular momentum
+    // V_ab = (2*pi/p) * F_m(p*RPC^2) * S_ab_primitive
     float val = (2.0f * M_PI / p) * boys(L_total, p * distSqPC) * overlapPrimitive(a, pA, b, pB);
     return val;
 }
@@ -321,16 +331,14 @@ float computeERI(const BasisFunction& a, const BasisFunction& b,
                     float alpha_pq = (p * q) / (p + q);
                     float distSqPQ = simd_dot(P - Q, P - Q);
                     
-                    // The Boys index m must account for the total angular momentum of all 4 functions
                     int L_all = getL(a.type).l_total + getL(b.type).l_total + 
                                 getL(c.type).l_total + getL(d.type).l_total;
                     
+                    // Analytic ERI for primitives: (2*pi^2.5) / (p*q*sqrt(p+q)) * F_m(...)
                     float val = (2.0f * std::pow(M_PI, 2.5f) / (p * q * std::sqrt(p + q))) * boys(L_all, alpha_pq * distSqPQ);
                     
+                    // Weights already contain normalization from Physics.cpp
                     float weight = a.primitives[i].d * b.primitives[j].d * c.primitives[k].d * d.primitives[l].d;
-                    weight *= normalization(a1, a.type) * normalization(a2, b.type);
-                    weight *= normalization(a3, c.type) * normalization(a4, d.type);
-                    
                     total += weight * val;
                 }
             }
@@ -353,7 +361,6 @@ void computeOneElectronMatrices(Molecule& mol, Eigen::MatrixXf& T, Eigen::Matrix
             for (int pA = 0; pA < 3; ++pA) {
                 for (int pB = 0; pB < 3; ++pB) {
                     float d12 = mol.basisSet[i].primitives[pA].d * mol.basisSet[j].primitives[pB].d;
-                    
                     s_ij += d12 * overlapPrimitive(mol.basisSet[i], pA, mol.basisSet[j], pB);
                     t_ij += d12 * kineticPrimitive(mol.basisSet[i], pA, mol.basisSet[j], pB);
                     
@@ -378,12 +385,12 @@ using namespace metal;
 
 // Matches Physics.hpp GPUBasisFunction
 struct GPUBasisFunction {
-    float4 center;     // .xyz = position, .w = type (0:S, 1-3:P, 4-8:D)
+    float4 center;     // .xyz = position, .w = type
     float4 alphas;     // .xyz = 3 alpha primitives
-    float4 coeffs;     // .xyz = 3 contraction coefficients (d)
+    float4 coeffs;     // .xyz = 3 contraction coefficients
 };
 
-// Matches Renderer.hpp GlobalUniforms
+// Matches Renderer.hpp GlobalUniforms (272 bytes)
 struct GlobalUniforms {
     float4x4 mvp;
     float4x4 invView;
@@ -398,10 +405,13 @@ struct GlobalUniforms {
     int viewMode;
     int clippingActive;
     float clippingZ;
-    float padding;
+    float resolutionScale;
+
+    float4 gridMin;
+    float4 gridMax;
 };
 
-// --- PHYSICS ENGINE ---
+// --- PHYSICS UTILITIES ---
 
 float get_norm(float alpha, int type) {
     float s_norm = pow(2.0 * alpha / 3.14159265, 0.75);
@@ -418,12 +428,10 @@ float evaluate_phi(float3 p, GPUBasisFunction bf) {
     
     float phi = 0.0;
     for(int i = 0; i < 3; i++) {
-        float alpha = bf.alphas[i];
-        float d = bf.coeffs[i];
-        phi += d * get_norm(alpha, type) * exp(-alpha * r2);
+        phi += bf.coeffs[i] * get_norm(bf.alphas[i], type) * exp(-bf.alphas[i] * r2);
     }
     
-    if (type == 0) { /* S */ }
+    if (type == 0); 
     else if (type == 1) phi *= r_vec.x;
     else if (type == 2) phi *= r_vec.y;
     else if (type == 3) phi *= r_vec.z;
@@ -436,6 +444,48 @@ float evaluate_phi(float3 p, GPUBasisFunction bf) {
     return phi;
 }
 
+// --- VOXELIZATION COMPUTE KERNEL ---
+
+kernel void voxelize_comp(uint3 tid [[thread_position_in_grid]],
+                          texture3d<float, access::write> voxelTex [[texture(0)]],
+                          constant GlobalUniforms &uni [[buffer(0)]],
+                          constant GPUBasisFunction *bfs [[buffer(1)]],
+                          constant float *matrixData [[buffer(2)]]) 
+{
+    uint3 res = uint3(voxelTex.get_width(), voxelTex.get_height(), voxelTex.get_depth());
+    if (tid.x >= res.x || tid.y >= res.y || tid.z >= res.z) return;
+
+    float3 uvw = float3(tid) / float3(res - 1);
+    float3 p = mix(uni.gridMin.xyz, uni.gridMax.xyz, uvw);
+
+    float val = 0.0;
+    int N = uni.basisCount;
+
+    if (uni.viewMode == 0) { // MO Mode (Visualizing Alpha set)
+        for (int mu = 0; mu < N; mu++) {
+            val += matrixData[mu * N + uni.selectedMO] * evaluate_phi(p, bfs[mu]);
+        }
+    } 
+    else if (uni.viewMode == 1) { // Total Density Mode (P_alpha + P_beta sum)
+        float phis[64];
+        int limit = min(N, 64);
+        for(int mu=0; mu<limit; mu++) phis[mu] = evaluate_phi(p, bfs[mu]);
+        
+        for (int mu = 0; mu < limit; mu++) {
+            for (int nu = 0; nu < limit; nu++) {
+                val += matrixData[mu * N + nu] * phis[mu] * phis[nu];
+            }
+        }
+    }
+    else if (uni.viewMode == 2) { // AO Mode
+        if (uni.selectedAO < N) {
+            val = evaluate_phi(p, bfs[uni.selectedAO]);
+        }
+    }
+
+    voxelTex.write(val, tid);
+}
+
 // --- RENDER PIPELINE ---
 
 struct VertexOut {
@@ -443,7 +493,6 @@ struct VertexOut {
     float2 uv;
 };
 
-// Generates a full-screen triangle covering [-1, 1]
 vertex VertexOut vertex_main(uint vid [[vertex_id]]) {
     VertexOut out;
     float2 tex = float2((vid << 1) & 2, vid & 2);
@@ -453,11 +502,9 @@ vertex VertexOut vertex_main(uint vid [[vertex_id]]) {
 }
 
 fragment float4 fragment_main(VertexOut in [[stage_in]],
-                               constant GlobalUniforms &uni  [[buffer(0)]],
-                               constant GPUBasisFunction *bfs [[buffer(1)]],
-                               constant float *matrixData     [[buffer(2)]]) 
+                               constant GlobalUniforms &uni [[buffer(0)]],
+                               texture3d<float> voxelTexture [[texture(0)]]) 
 {
-    // 1. Ray Setup (Transform screen UV to World Space)
     float4 target_ndc = float4(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, 0.0, 1.0);
     float4 target_view = uni.invProj * target_ndc;
     target_view /= target_view.w;
@@ -465,64 +512,57 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
     float3 rayOrigin = uni.cameraPos.xyz;
     float3 rayDir = normalize((uni.invView * float4(target_view.xyz, 0.0)).xyz);
     
-    // 2. Marching Parameters
-    const int maxSteps = 110; //It was 110
-    const float stepSize = 0.15;
+    const int maxSteps = 128; 
+    const float stepSize = 0.18; // Adjusted for larger grid
     float3 accumColor = float3(0.0);
     float accumAlpha = 0.0;
     
-    float t = 0.5; // Start distance
+    constexpr sampler s(address::clamp_to_zero, filter::linear);
+    float t = 0.5; 
     
     for (int i = 0; i < maxSteps; i++) {
         float3 p = rayOrigin + rayDir * t;
         t += stepSize;
         
-        // Clipping Plane check
         if (uni.clippingActive != 0 && p.z > uni.clippingZ) continue;
 
-        float val = 0.0;
-        float3 stepColor = float3(0.0);
-
-        if (uni.viewMode == 0) { // MO Mode
-            for (int mu = 0; mu < uni.basisCount; mu++) {
-                val += matrixData[mu * uni.basisCount + uni.selectedMO] * evaluate_phi(p, bfs[mu]);
-            }
-            stepColor = (val > 0) ? float3(0.0, 0.8, 1.0) : float3(1.0, 0.0, 0.8);
-        } 
-        else if (uni.viewMode == 1) { // Density Mode
-            float phis[64];
-            int limit = min(uni.basisCount, 64);
-            for(int mu=0; mu<limit; mu++) phis[mu] = evaluate_phi(p, bfs[mu]);
-            
-            for (int mu = 0; mu < limit; mu++) {
-                for (int nu = 0; nu < limit; nu++) {
-                    val += matrixData[mu * uni.basisCount + nu] * phis[mu] * phis[nu];
-                }
-            }
-            stepColor = float3(0.85, 0.95, 1.0);
-        }
-        else if (uni.viewMode == 2) { // AO Mode
-            if (uni.selectedAO < uni.basisCount) {
-                val = evaluate_phi(p, bfs[uni.selectedAO]);
-            }
-            stepColor = (val > 0) ? float3(0.0, 0.8, 1.0) : float3(1.0, 0.0, 0.8);
+        float3 uvw = (p - uni.gridMin.xyz) / (uni.gridMax.xyz - uni.gridMin.xyz);
+        
+        // Boundary Check
+        if (any(uvw < 0.0) || any(uvw > 1.0)) {
+            if (t > 15.0) break; 
+            continue;
         }
 
-        // 3. Volumetric Integration
-        float density = abs(val);
-        float opacity = saturate(density * 1.5); // Tune gain for gas thickness
+        float val = voxelTexture.sample(s, uvw).r;
+        
+        float3 stepColor = (uni.viewMode == 1) ? float3(0.85, 0.95, 1.0) : 
+                          ((val > 0) ? float3(0.0, 0.8, 1.0) : float3(1.0, 0.0, 0.8));
+
+        // Soft Edge Fade: Forces density to zero near the voxel box walls
+        float3 edgeDist = min(uvw, 1.0 - uvw);
+        float edgeFade = smoothstep(0.0, 0.08, min(edgeDist.x, min(edgeDist.y, edgeDist.z)));
+
+        float density = abs(val) * edgeFade;
+        float opacity = saturate(density * 1.8); 
         
         if (opacity > 0.001) {
-            // Front-to-back blending
             float weight = (1.0 - accumAlpha) * opacity;
             accumColor += stepColor * weight;
             accumAlpha += weight;
         }
 
-        if (accumAlpha >= 0.98) break; // Early exit if opaque
+        if (accumAlpha >= 0.98) break; 
     }
 
     return float4(accumColor, accumAlpha);
+}
+
+fragment float4 upscale_fragment(VertexOut in [[stage_in]],
+                                 texture2d<float> lowResTexture [[texture(0)]]) 
+{
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    return lowResTexture.sample(s, in.uv);
 }
 ```
 
@@ -530,6 +570,40 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
 #include "Physics.hpp"
 #include <iostream>
 #include <cmath>
+#include <algorithm>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+// Helper to calculate the normalization constant for a specific primitive Gaussian.
+// This ensures <phi|phi> = 1 for the primitive before contraction.
+static float calculatePrimitiveNorm(float alpha, ShellType type) {
+    // Basic S-orbital normalization: (2*alpha/pi)^(3/4)
+    float sNorm = std::pow(2.0f * alpha / (float)M_PI, 0.75f);
+    
+    // Adjust based on angular momentum (l)
+    switch (type) {
+        case ShellType::S:
+            return sNorm;
+        case ShellType::Px:
+        case ShellType::Py:
+        case ShellType::Pz:
+            // P-orbitals (l=1): Multiply by sqrt(4*alpha)
+            return sNorm * std::sqrt(4.0f * alpha);
+        case ShellType::Dxy:
+        case ShellType::Dyz:
+        case ShellType::Dzx:
+            // D-orbitals (l=2): Multiply by (4*alpha)
+            return sNorm * (4.0f * alpha);
+        case ShellType::Dx2y2:
+        case ShellType::Dz2:
+            // Cartesian D-orbitals with l=2 components require 1/sqrt(3) scaling
+            return sNorm * (4.0f * alpha) / std::sqrt(3.0f);
+        default:
+            return sNorm;
+    }
+}
 
 void Molecule::addAtom(std::string element, simd_float3 pos) {
     int z = 0;
@@ -541,9 +615,10 @@ void Molecule::addAtom(std::string element, simd_float3 pos) {
     atoms.push_back({element, pos, z});
     
     geometryVersion++;
-    isRHFConverged = false; 
+    isConverged = false; 
     
     buildBasisSet();
+    assignElectrons(0, 1); 
     calculateNuclearRepulsion();
 }
 
@@ -551,7 +626,7 @@ void Molecule::updateAtomPosition(int index, simd_float3 newPos) {
     if (index >= 0 && index < (int)atoms.size()) {
         atoms[index].position = newPos;
         geometryVersion++;
-        isRHFConverged = false;
+        isConverged = false;
         
         for (auto& bf : basisSet) {
             if (bf.atomIndex == index) {
@@ -562,16 +637,24 @@ void Molecule::updateAtomPosition(int index, simd_float3 newPos) {
     }
 }
 
+void Molecule::assignElectrons(int charge, int multiplicity) {
+    int totalElectrons = getTotalElectrons() - charge;
+    numAlpha = (totalElectrons + multiplicity - 1) / 2;
+    numBeta = totalElectrons - numAlpha;
+}
+
 void Molecule::buildBasisSet() {
     basisSet.clear();
     for (int i = 0; i < (int)atoms.size(); ++i) {
         addSTO3G(atoms[i].atomicNumber, atoms[i].position, i);
     }
 
-    long N = basisSet.size();
+    long N = (long)basisSet.size();
     if (N > 0) {
-        densityMatrix = Eigen::MatrixXf::Zero(N, N);
-        coefficientMatrix = Eigen::MatrixXf::Identity(N, N);
+        densityMatrixAlpha = Eigen::MatrixXf::Zero(N, N);
+        coefficientMatrixAlpha = Eigen::MatrixXf::Identity(N, N);
+        densityMatrixBeta = Eigen::MatrixXf::Zero(N, N);
+        coefficientMatrixBeta = Eigen::MatrixXf::Identity(N, N);
         overlapMatrix = Eigen::MatrixXf::Identity(N, N);
     }
 }
@@ -592,7 +675,12 @@ void Molecule::calculateNuclearRepulsion() {
 }
 
 void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
-    auto add_shell = [&](ShellType type, const std::vector<GaussianPrimitive>& prims) {
+    auto add_shell = [&](ShellType type, std::vector<GaussianPrimitive> prims) {
+        // Pre-normalize the contraction coefficients
+        for (auto& p : prims) {
+            p.d *= calculatePrimitiveNorm(p.alpha, type);
+        }
+
         BasisFunction bf;
         bf.center = pos;
         bf.atomIndex = atomIdx;
@@ -601,49 +689,39 @@ void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
         basisSet.push_back(bf);
     };
 
-    // --- 1. HYDROGEN (1s) ---
     if (atomicNumber == 1) {
         add_shell(ShellType::S, {{3.42525f, 0.15433f}, {0.62391f, 0.53533f}, {0.16886f, 0.44463f}});
     } 
-    // --- 2. CARBON (6) / OXYGEN (8) ---
     else if (atomicNumber == 6 || atomicNumber == 8) {
         float s1_alpha = (atomicNumber == 6) ? 71.6168f : 130.7093f;
         float s2_alpha = (atomicNumber == 6) ? 3.42525f : 5.03315f;
         
-        // 1s
         add_shell(ShellType::S, {{s1_alpha, 0.15433f}, {s1_alpha*0.18f, 0.53533f}, {s1_alpha*0.045f, 0.44463f}});
-        // 2s
         add_shell(ShellType::S, {{s2_alpha, -0.09996f}, {s2_alpha*0.18f, 0.39951f}, {s2_alpha*0.045f, 0.73603f}});
-        // 2p (x, y, z)
+        
         std::vector<GaussianPrimitive> pPrims = {{s2_alpha, 0.15591f}, {s2_alpha*0.18f, 0.60768f}, {s2_alpha*0.045f, 0.39195f}};
-        for (int t = 1; t <= 3; ++t) add_shell(static_cast<ShellType>(t), pPrims);
+        add_shell(ShellType::Px, pPrims);
+        add_shell(ShellType::Py, pPrims);
+        add_shell(ShellType::Pz, pPrims);
     }
-    // --- 3. KRYPTON (36) ---
     else if (atomicNumber == 36) {
-        // Exponents for Kr shells (Approximated STO-3G)
         float a1s = 2600.0f, a2sp = 550.0f, a3sp = 120.0f, a3d = 52.0f, a4sp = 3.8f;
-
-        // n=1: 1s
         add_shell(ShellType::S, {{a1s, 0.15f}, {a1s*0.25f, 0.53f}, {a1s*0.08f, 0.44f}});
-        
-        // n=2: 2s, 2p
         add_shell(ShellType::S, {{a2sp, -0.10f}, {a2sp*0.25f, 0.40f}, {a2sp*0.08f, 0.73f}});
-        std::vector<GaussianPrimitive> p2Prims = {{a2sp, 0.15f}, {a2sp*0.25f, 0.60f}, {a2sp*0.08f, 0.39f}};
-        for(int i=1; i<=3; i++) add_shell(static_cast<ShellType>(i), p2Prims);
         
-        // n=3: 3s, 3p, 3d
+        std::vector<GaussianPrimitive> p2Prims = {{a2sp, 0.15f}, {a2sp*0.25f, 0.60f}, {a2sp*0.08f, 0.39f}};
+        add_shell(ShellType::Px, p2Prims); add_shell(ShellType::Py, p2Prims); add_shell(ShellType::Pz, p2Prims);
+
         add_shell(ShellType::S, {{a3sp, -0.15f}, {a3sp*0.25f, 0.45f}, {a3sp*0.08f, 0.80f}});
         std::vector<GaussianPrimitive> p3Prims = {{a3sp, 0.20f}, {a3sp*0.25f, 0.65f}, {a3sp*0.08f, 0.45f}};
-        for(int i=1; i<=3; i++) add_shell(static_cast<ShellType>(i), p3Prims);
+        add_shell(ShellType::Px, p3Prims); add_shell(ShellType::Py, p3Prims); add_shell(ShellType::Pz, p3Prims);
         
-        // 3d (The crucial cloverleaf orbitals)
         std::vector<GaussianPrimitive> d3Prims = {{a3d, 0.31f}, {a3d*0.25f, 0.58f}, {a3d*0.08f, 0.21f}};
         for(int i=4; i<=8; i++) add_shell(static_cast<ShellType>(i), d3Prims);
         
-        // n=4: 4s, 4p (Valence)
         add_shell(ShellType::S, {{a4sp, -0.20f}, {a4sp*0.25f, 0.50f}, {a4sp*0.08f, 0.85f}});
         std::vector<GaussianPrimitive> p4Prims = {{a4sp, 0.25f}, {a4sp*0.25f, 0.70f}, {a4sp*0.08f, 0.55f}};
-        for(int i=1; i<=3; i++) add_shell(static_cast<ShellType>(i), p4Prims);
+        add_shell(ShellType::Px, p4Prims); add_shell(ShellType::Py, p4Prims); add_shell(ShellType::Pz, p4Prims);
     }
 }
 
@@ -715,53 +793,39 @@ namespace Integrals {
 #include "Integrals.hpp"
 #include <iostream>
 #include <algorithm>
+#include <random>
 
 namespace Solver {
+
+static constexpr float HARTREE_TO_EV = 27.2114f;
 
 // --- Helper Functions ---
 
 float getVSIP(const Molecule& mol, const BasisFunction& bf) {
-    // Get atomic context for the basis function
     int z = mol.atoms[bf.atomIndex].atomicNumber;
     ShellType type = bf.type;
     float alpha = bf.primitives[0].alpha;
 
-    // 1. Hydrogen
     if (z == 1) return VSIP::H_1s;
-
-    // 2. Carbon / Oxygen
     if (z == 6 || z == 8) {
-        // Distinguish 1s core from 2s/2p valence
         if (alpha > 50.0f) return -11.0f; 
         return (type == ShellType::S) ? VSIP::C_2s : VSIP::C_2p;
     }
-
-    // 3. Krypton (Z=36)
     if (z == 36) {
-        if (alpha > 2000.0f) return -70.0f; // Kr 1s
-        if (alpha > 500.0f)  return -25.0f; // Kr 2s/2p
-        if (alpha > 100.0f)  return -12.0f; // Kr 3s/3p
-        
-        // 3d Orbitals: Crucial for the "Donut/Clover" shapes
-        if (type >= ShellType::Dxy && type <= ShellType::Dz2) {
-            return -3.50f; 
-        }
-
-        // 4s / 4p Valence
+        if (alpha > 2000.0f) return -70.0f; 
+        if (alpha > 500.0f)  return -25.0f; 
+        if (alpha > 100.0f)  return -12.0f; 
+        if (type >= ShellType::Dxy && type <= ShellType::Dz2) return -3.50f; 
         return (type == ShellType::S) ? -1.01f : -0.52f;
     }
-
-    return -0.5f; // Default fallback
+    return -0.5f;
 }
 
 Eigen::MatrixXf computeOrthogonalizer(const Eigen::MatrixXf& S) {
     Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> es(S);
-    
-    // Canonical Orthogonalization: S^-1/2
     Eigen::VectorXf invSqrtEv = es.eigenvalues().unaryExpr([](float x) {
         return (x > 1e-6f) ? 1.0f / std::sqrt(x) : 0.0f;
     });
-    
     return es.eigenvectors() * invSqrtEv.asDiagonal() * es.eigenvectors().transpose();
 }
 
@@ -777,37 +841,48 @@ void solveEHT(Molecule& mol) {
         for (int j = 0; j < N; ++j) {
             float Hii = getVSIP(mol, mol.basisSet[i]);
             float Hjj = getVSIP(mol, mol.basisSet[j]);
-            if (i == j) {
-                H(i, i) = Hii;
-            } else {
-                // Wolfsberg-Helmholz Formula
-                H(i, j) = 0.5f * K_WH * mol.overlapMatrix(i, j) * (Hii + Hjj);
-            }
+            if (i == j) H(i, i) = Hii;
+            else H(i, j) = 0.5f * K_WH * mol.overlapMatrix(i, j) * (Hii + Hjj);
         }
     }
 
-    // Solve Generalized Eigenvalue Problem: H*C = S*C*E
     Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXf> es(H, mol.overlapMatrix);
-    mol.coefficientMatrix = es.eigenvectors();
+
+    // --- NEW: Capture Energies ---
+    mol.orbitalEnergiesAlpha.clear();
+    mol.orbitalEnergiesBeta.clear();
+    for (int i = 0; i < N; ++i) {
+        float energyEV = es.eigenvalues()[i] * HARTREE_TO_EV;
+        mol.orbitalEnergiesAlpha.push_back(energyEV);
+        mol.orbitalEnergiesBeta.push_back(energyEV); // EHT spins are degenerate
+    }
     
-    // Build initial density matrix
-    mol.densityMatrix = Eigen::MatrixXf::Zero(N, N);
-    int numElec = mol.getTotalElectrons();
-    int occ = (numElec + 1) / 2;
+    // Split EHT density into Alpha and Beta
+    mol.densityMatrixAlpha = Eigen::MatrixXf::Zero(N, N);
+    mol.densityMatrixBeta = Eigen::MatrixXf::Zero(N, N);
     
+    // Assign electrons to Alpha
     for (int i = 0; i < N; ++i) {
         for (int j = 0; j < N; ++j) {
-            for (int m = 0; m < occ; ++m) {
-                float n = (m == occ - 1 && numElec % 2 != 0) ? 1.0f : 2.0f;
-                mol.densityMatrix(i, j) += n * mol.coefficientMatrix(i, m) * mol.coefficientMatrix(j, m);
+            for (int m = 0; m < mol.numAlpha; ++m) {
+                mol.densityMatrixAlpha(i, j) += es.eigenvectors()(i, m) * es.eigenvectors()(j, m);
+            }
+            for (int m = 0; m < mol.numBeta; ++m) {
+                mol.densityMatrixBeta(i, j) += es.eigenvectors()(i, m) * es.eigenvectors()(j, m);
             }
         }
     }
+    mol.coefficientMatrixAlpha = es.eigenvectors();
+    mol.coefficientMatrixBeta = es.eigenvectors();
 }
 
-void solveRHF(Molecule& mol, int maxIterations, float tolerance) {
+void solveUHF(Molecule& mol, int maxIterations, float tolerance) {
     // 1. Seed with EHT if density is empty
-    if (mol.densityMatrix.norm() < 1e-3) solveEHT(mol);
+    if (mol.densityMatrixAlpha.norm() < 1e-3) {
+        solveEHT(mol);
+        // Break Spin Symmetry: slightly perturb the Beta density
+        mol.densityMatrixBeta *= 0.95f; 
+    }
 
     Eigen::MatrixXf T, V;
     Integrals::computeOneElectronMatrices(mol, T, V);
@@ -816,70 +891,82 @@ void solveRHF(Molecule& mol, int maxIterations, float tolerance) {
     Eigen::MatrixXf X = computeOrthogonalizer(S);
     
     int N = (int)mol.basisSet.size();
-    int numElec = mol.getTotalElectrons();
-    int occ = (numElec + 1) / 2;
     float prevEnergy = 0.0f;
-
-    mol.isRHFConverged = false;
+    mol.isConverged = false;
 
     for (int iter = 0; iter < maxIterations; ++iter) {
         mol.lastIterationCount = iter + 1;
-        Eigen::MatrixXf G = Eigen::MatrixXf::Zero(N, N);
         
-        // 2. Build Fock Matrix G(P)
-        // (Uses the upgraded analytic ERIs from Integrals.cpp)
+        Eigen::MatrixXf Ga = Eigen::MatrixXf::Zero(N, N);
+        Eigen::MatrixXf Gb = Eigen::MatrixXf::Zero(N, N);
+        Eigen::MatrixXf P_total = mol.densityMatrixAlpha + mol.densityMatrixBeta;
+
+        // 2. Build Fock Matrices (Pople-Nesbet)
         for (int i = 0; i < N; ++i) {
             for (int j = 0; j <= i; ++j) {
                 for (int k = 0; k < N; ++k) {
-                    for (int l = 0; l <= k; ++l) {
+                    for (int l = 0; l < N; ++l) {
                         float eri_direct = Integrals::computeERI(mol.basisSet[i], mol.basisSet[j], mol.basisSet[k], mol.basisSet[l]);
                         float eri_exchange = Integrals::computeERI(mol.basisSet[i], mol.basisSet[k], mol.basisSet[j], mol.basisSet[l]);
                         
-                        float P_kl = mol.densityMatrix(k, l);
-                        if (k != l) P_kl *= 2.0f;
-
-                        G(i, j) += P_kl * (eri_direct - 0.5f * eri_exchange);
+                        Ga(i, j) += P_total(k, l) * eri_direct - mol.densityMatrixAlpha(k, l) * eri_exchange;
+                        Gb(i, j) += P_total(k, l) * eri_direct - mol.densityMatrixBeta(k, l) * eri_exchange;
                     }
                 }
-                G(j, i) = G(i, j); 
+                Ga(j, i) = Ga(i, j);
+                Gb(j, i) = Gb(i, j);
             }
         }
 
-        Eigen::MatrixXf F = Hcore + G;
-        Eigen::MatrixXf F_prime = X.transpose() * F * X;
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> es(F_prime);
-        Eigen::MatrixXf C = X * es.eigenvectors();
+        Eigen::MatrixXf Fa = Hcore + Ga;
+        Eigen::MatrixXf Fb = Hcore + Gb;
 
-        // 3. Calculate Electronic Energy
+        // 3. Diagonalize both Alpha and Beta
+        // --- FIXED LAMBDA SIGNATURE BELOW ---
+        auto solve_spin = [&](const Eigen::MatrixXf& F, int occCount, 
+                             Eigen::MatrixXf& C_out, Eigen::MatrixXf& P_out, 
+                             std::vector<float>& E_out) { // Added E_out here
+            Eigen::MatrixXf F_prime = X.transpose() * F * X;
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> es(F_prime);
+            C_out = X * es.eigenvectors();
+            
+            // Capture Energies
+            E_out.clear();
+            for (int i = 0; i < N; ++i) {
+                E_out.push_back(es.eigenvalues()[i] * HARTREE_TO_EV);
+            }
+
+            Eigen::MatrixXf P_new = Eigen::MatrixXf::Zero(N, N);
+            for (int i = 0; i < N; ++i)
+                for (int j = 0; j < N; ++j)
+                    for (int m = 0; m < occCount; ++m)
+                        P_new(i, j) += C_out(i, m) * C_out(j, m);
+            
+            P_out = 0.5f * P_new + 0.5f * P_out;
+        };
+
+        // Call for Alpha
+        solve_spin(Fa, mol.numAlpha, mol.coefficientMatrixAlpha, mol.densityMatrixAlpha, mol.orbitalEnergiesAlpha);
+        
+        // Call for Beta
+        solve_spin(Fb, mol.numBeta, mol.coefficientMatrixBeta, mol.densityMatrixBeta, mol.orbitalEnergiesBeta);
+
+        // 4. Calculate UHF Electronic Energy
         float energy = 0.0f;
         for (int i = 0; i < N; ++i) {
             for (int j = 0; j < N; ++j) {
-                energy += 0.5f * mol.densityMatrix(i, j) * (Hcore(i, j) + F(i, j));
-            }
-        }
-
-        // 4. Form New Density Matrix
-        Eigen::MatrixXf P_new = Eigen::MatrixXf::Zero(N, N);
-        for (int i = 0; i < N; ++i) {
-            for (int j = 0; j < N; ++j) {
-                for (int m = 0; m < occ; ++m) {
-                    float n = (m == occ - 1 && numElec % 2 != 0) ? 1.0f : 2.0f;
-                    P_new(i, j) += n * C(i, m) * C(j, m);
-                }
+                energy += 0.5f * (mol.densityMatrixAlpha(i, j) * (Hcore(i, j) + Fa(i, j)) +
+                                  mol.densityMatrixBeta(i, j) * (Hcore(i, j) + Fb(i, j)));
             }
         }
 
         float deltaE = std::abs(energy - prevEnergy);
         mol.lastDeltaE = deltaE;
-        
-        // 5. Update State with Damping
-        mol.densityMatrix = 0.5f * P_new + 0.5f * mol.densityMatrix;
-        mol.coefficientMatrix = C;
         mol.electronicEnergy = energy;
         mol.totalEnergy = mol.nuclearEnergy + mol.electronicEnergy;
 
         if (deltaE < tolerance && iter > 1) {
-            mol.isRHFConverged = true;
+            mol.isConverged = true;
             return;
         }
         prevEnergy = energy;
@@ -963,7 +1050,8 @@ void solve_current_theory() {
     if (currentTheory == 0) {
         Solver::solveEHT(mol);
     } else {
-        Solver::solveRHF(mol);
+        // Updated to call the UHF solver
+        Solver::solveUHF(mol);
     }
 }
 
@@ -1006,7 +1094,24 @@ int main() {
     ImGui_ImplGlfw_InitForOther(window, true);
     MetalRenderer renderer(window);
 
-    mol.addAtom("C", simd_make_float3(0, 0, 0));
+    // mol.addAtom("C", simd_make_float3(0, 0, 0));
+
+    // mol.addAtom("C", simd_make_float3( 0.000f,  0.000f,  0.000f));
+    // mol.addAtom("H", simd_make_float3( 0.629f,  0.629f,  0.629f));
+    // mol.addAtom("H", simd_make_float3( 0.629f, -0.629f, -0.629f));
+    // mol.addAtom("H", simd_make_float3(-0.629f,  0.629f, -0.629f));
+    // mol.addAtom("H", simd_make_float3(-0.629f, -0.629f,  0.629f));
+
+   
+    // // Add Oxygen and Hydrogen (Distance ~0.96 Angstroms)
+    // mol.addAtom("O", simd_make_float3(0.0000f, 0.0000f, 0.0000f));
+    // mol.addAtom("H", simd_make_float3(0.0000f, 0.9600f, 0.0000f));
+    // // Configure as a Radical
+    // // Charge = 0 (Neutral OH)
+    // // Multiplicity = 2 (Doublet / Radical)
+    // mol.assignElectrons(0, 2); 
+
+
     solve_current_theory();
 
     while (!glfwWindowShouldClose(window)) {
@@ -1028,14 +1133,15 @@ int main() {
         ImGui::Begin("Quantum Chemistry Control");
 
         if (ImGui::CollapsingHeader("Solver Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
-            const char* theories[] = { "Extended Hückel (Fast)", "Hartree-Fock (Accurate)" };
+            const char* theories[] = { "Extended Hückel (Fast)", "Unrestricted HF (Accurate)" };
             if (ImGui::Combo("Theory Mode", &currentTheory, theories, 2)) {
                 solve_current_theory();
             }
             
             if (currentTheory == 1) {
-                if (mol.isRHFConverged) 
-                    ImGui::TextColored(ImVec4(0, 1, 0, 1), "STATUS: RHF Converged");
+                // Updated to use the new 'isConverged' flag from Physics.hpp
+                if (mol.isConverged) 
+                    ImGui::TextColored(ImVec4(0, 1, 0, 1), "STATUS: UHF Converged");
                 else 
                     ImGui::TextColored(ImVec4(1, 0, 0, 1), "STATUS: Unconverged");
                 ImGui::Text("Last Delta E: %.8f", mol.lastDeltaE);
@@ -1049,6 +1155,32 @@ int main() {
             int maxIdx = (int)mol.basisSet.size() - 1;
             if (currentViewMode == 0) {
                 ImGui::SliderInt("MO Index", &selectedMOIdx, 0, std::max(0, maxIdx));
+
+                // --- NEW: Orbital Energy List ---
+                ImGui::TextColored(ImVec4(1, 1, 0, 1), "Orbital Energy Levels (Alpha):");
+                ImGui::BeginChild("EnergyList", ImVec2(0, 150), true);
+                for (int i = 0; i < (int)mol.orbitalEnergiesAlpha.size(); ++i) {
+                    float energy = mol.orbitalEnergiesAlpha[i];
+                    
+                    // Highlight the currently selected MO
+                    bool isSelected = (i == selectedMOIdx);
+                    
+                    // Color code: Occupied (Greenish) vs Virtual (Grey/Blue)
+                    ImVec4 color = (i < mol.numAlpha) ? ImVec4(0.4f, 1.0f, 0.4f, 1.0f) : ImVec4(0.7f, 0.7f, 1.0f, 1.0f);
+                    
+                    if (isSelected) ImGui::Selectable("##hidden", true); // Visual highlight bar
+                    ImGui::SameLine();
+                    
+                    ImGui::TextColored(color, "MO %d: %.3f eV %s", 
+                        i, energy, (i < mol.numAlpha ? "[OCC]" : "[VIR]"));
+                }
+                ImGui::EndChild();
+
+                // Display HOMO-LUMO Gap if applicable
+                if (mol.numAlpha > 0 && mol.numAlpha < (int)mol.orbitalEnergiesAlpha.size()) {
+                    float gap = mol.orbitalEnergiesAlpha[mol.numAlpha] - mol.orbitalEnergiesAlpha[mol.numAlpha - 1];
+                    ImGui::Text("HOMO-LUMO Gap: %.3f eV", gap);
+                }
             } else if (currentViewMode == 2) {
                 ImGui::SliderInt("AO Index", &selectedAOIdx, 0, std::max(0, maxIdx));
                 if (maxIdx >= 0 && selectedAOIdx < (int)mol.basisSet.size()) {
@@ -1153,15 +1285,26 @@ int main() {
 
 static const int kMaxBuffersInFlight = 3;
 static const int kMaxBasisFunctions = 64; 
+static const float kInternalScale = 0.5f;   // Resolution Scaling
+static const int kVoxelRes = 128;           // 3D Grid Resolution
 
 struct RendererImpl {
     id<MTLDevice> device;
     id<MTLCommandQueue> commandQueue;
     id<MTLRenderPipelineState> renderPSO;
+    id<MTLRenderPipelineState> upscalePSO;
+    id<MTLComputePipelineState> voxelizePSO; 
+    
+    id<MTLTexture> lowResTexture;
+    id<MTLTexture> voxelTexture;            
     
     id<MTLBuffer> uniformBuffers[kMaxBuffersInFlight];
     id<MTLBuffer> matrixBuffers[kMaxBuffersInFlight];
     id<MTLBuffer> basisBufferPool[kMaxBuffersInFlight];
+    
+    uint32_t lastGeoVersion = 0xFFFFFFFF;
+    int lastViewMode = -1;
+    int lastSelectedIdx = -1;
     
     dispatch_semaphore_t inFlightSemaphore;
     uint8_t currentBufferIndex = 0;
@@ -1197,19 +1340,36 @@ MetalRenderer::MetalRenderer(GLFWwindow* window) {
         std::cerr << "Metal Shader Error: " << [[error localizedDescription] UTF8String] << std::endl;
     }
 
+    // 1. Raymarching Pipeline
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [library newFunctionWithName:@"vertex_main"];
     pd.fragmentFunction = [library newFunctionWithName:@"fragment_main"];
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm; 
-    
-    // --- ENABLE STANDARD ALPHA BLENDING FOR VOLUMETRIC RAYMARCHING ---
     pd.colorAttachments[0].blendingEnabled = YES;
     pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
     pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorSourceAlpha;
-    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    
     out->renderPSO = [out->device newRenderPipelineStateWithDescriptor:pd error:&error];
+
+    // 2. Upscale Pipeline
+    MTLRenderPipelineDescriptor *upd = [MTLRenderPipelineDescriptor new];
+    upd.vertexFunction = [library newFunctionWithName:@"vertex_main"];
+    upd.fragmentFunction = [library newFunctionWithName:@"upscale_fragment"];
+    upd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    out->upscalePSO = [out->device newRenderPipelineStateWithDescriptor:upd error:&error];
+
+    // 3. Voxelize Compute Pipeline
+    out->voxelizePSO = [out->device newComputePipelineStateWithFunction:[library newFunctionWithName:@"voxelize_comp"] error:&error];
+
+    // 4. Create 3D Texture
+    MTLTextureDescriptor *vtd = [MTLTextureDescriptor new];
+    vtd.textureType = MTLTextureType3D;
+    vtd.pixelFormat = MTLPixelFormatR32Float;
+    vtd.width = kVoxelRes;
+    vtd.height = kVoxelRes;
+    vtd.depth = kVoxelRes;
+    vtd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+    vtd.storageMode = MTLStorageModePrivate; 
+    out->voxelTexture = [out->device newTextureWithDescriptor:vtd];
 
     for(int i=0; i<kMaxBuffersInFlight; i++) {
         out->uniformBuffers[i] = [out->device newBufferWithLength:sizeof(GlobalUniforms) options:MTLResourceStorageModeShared];
@@ -1233,70 +1393,113 @@ void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) 
     dispatch_semaphore_wait(out->inFlightSemaphore, DISPATCH_TIME_FOREVER);
     out->currentBufferIndex = (out->currentBufferIndex + 1) % kMaxBuffersInFlight;
 
-    // 1. Update Uniforms
-    memcpy(out->uniformBuffers[out->currentBufferIndex].contents, &uniforms, sizeof(GlobalUniforms));
+    // --- 1. Update Grid Bounds and Uniforms ---
+    GlobalUniforms updatedUniforms = uniforms;
+    updatedUniforms.resolutionScale = kInternalScale;
+    updatedUniforms.gridMin = simd_make_float4(-12.0f, -12.0f, -12.0f, 1.0f);
+    updatedUniforms.gridMax = simd_make_float4( 12.0f,  12.0f,  12.0f, 1.0f);
+    memcpy(out->uniformBuffers[out->currentBufferIndex].contents, &updatedUniforms, sizeof(GlobalUniforms));
     
-    // 2. Update Basis Data
     auto gpuBasis = mol.getGPUBasisData();
     if (!gpuBasis.empty()) {
         size_t copySize = std::min(gpuBasis.size(), (size_t)kMaxBasisFunctions) * sizeof(GPUBasisFunction);
         memcpy(out->basisBufferPool[out->currentBufferIndex].contents, gpuBasis.data(), copySize);
     }
-    
-    // 3. Update Matrix Data
+
+    // --- 2. Update Matrix Data (UHF AGGREGATION) ---
     size_t N = mol.basisSet.size();
-    if (N > 0 && N <= kMaxBasisFunctions && uniforms.viewMode != 2) {
+    if (N > 0 && N <= kMaxBasisFunctions) {
         float* matrixPtr = (float*)out->matrixBuffers[out->currentBufferIndex].contents;
-        const Eigen::MatrixXf& source = (uniforms.viewMode == 0) ? mol.coefficientMatrix : mol.densityMatrix;
         
-        for(size_t i = 0; i < N; ++i) {
-            for(size_t j = 0; j < N; ++j) {
-                matrixPtr[i * N + j] = source(i, j);
+        if (uniforms.viewMode == 0) {
+            // MO Mode: Default to Alpha Coefficients
+            const Eigen::MatrixXf& source = mol.coefficientMatrixAlpha;
+            for(size_t i = 0; i < N; ++i)
+                for(size_t j = 0; j < N; ++j)
+                    matrixPtr[i * N + j] = source(i, j);
+        } else {
+            // Total Density Mode: Sum Alpha and Beta densities
+            for(size_t i = 0; i < N; ++i) {
+                for(size_t j = 0; j < N; ++j) {
+                    matrixPtr[i * N + j] = mol.densityMatrixAlpha(i, j) + mol.densityMatrixBeta(i, j);
+                }
             }
         }
     }
 
     id<MTLCommandBuffer> commandBuffer = [out->commandQueue commandBuffer];
-    
-    // Compute encoder is removed as point generation is no longer required.
 
-    id<CAMetalDrawable> drawable = [out->metalLayer nextDrawable];
-    if (!drawable) {
-        dispatch_semaphore_signal(out->inFlightSemaphore);
-        return;
+    // --- 3. UHF Voxelization Trigger ---
+    int currentSelectedIdx = (uniforms.viewMode == 0) ? uniforms.selectedMO : uniforms.selectedAO;
+    bool stateChanged = (mol.geometryVersion != out->lastGeoVersion) || 
+                        (uniforms.viewMode != out->lastViewMode) || 
+                        (currentSelectedIdx != out->lastSelectedIdx);
+
+    if (stateChanged) {
+        id<MTLComputeCommandEncoder> computeEncoder = [commandBuffer computeCommandEncoder];
+        [computeEncoder setComputePipelineState:out->voxelizePSO];
+        [computeEncoder setTexture:out->voxelTexture atIndex:0];
+        [computeEncoder setBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:0];
+        [computeEncoder setBuffer:out->basisBufferPool[out->currentBufferIndex] offset:0 atIndex:1];
+        [computeEncoder setBuffer:out->matrixBuffers[out->currentBufferIndex] offset:0 atIndex:2];
+
+        MTLSize threadsPerGroup = MTLSizeMake(8, 8, 8);
+        MTLSize threadgroups = MTLSizeMake((kVoxelRes + 7) / 8, (kVoxelRes + 7) / 8, (kVoxelRes + 7) / 8);
+        [computeEncoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+        [computeEncoder endEncoding];
+
+        out->lastGeoVersion = mol.geometryVersion;
+        out->lastViewMode = uniforms.viewMode;
+        out->lastSelectedIdx = currentSelectedIdx;
     }
 
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    rpd.colorAttachments[0].texture = drawable.texture;
-    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.03, 1.0); 
-    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-
-    ImGui_ImplMetal_NewFrame(rpd); 
-
-    id<MTLRenderCommandEncoder> renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:rpd];
-    [renderEncoder setRenderPipelineState:out->renderPSO];
+    // --- 4. Render Passes ---
+    CGSize layerSize = out->metalLayer.drawableSize;
+    uint32_t lowResW = (uint32_t)(layerSize.width * kInternalScale);
+    uint32_t lowResH = (uint32_t)(layerSize.height * kInternalScale);
     
-    // Vertex Stage: Pass uniforms for quad generation
-    [renderEncoder setVertexBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:1];
-    
-    // Fragment Stage: Pass all quantum data required for Procedural Raymarching
-    [renderEncoder setFragmentBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:0];
-    [renderEncoder setFragmentBuffer:out->basisBufferPool[out->currentBufferIndex] offset:0 atIndex:1];
-    [renderEncoder setFragmentBuffer:out->matrixBuffers[out->currentBufferIndex] offset:0 atIndex:2];
-    
-    // Draw 3 vertices of a full-screen triangle
-    [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (!out->lowResTexture || out->lowResTexture.width != lowResW || out->lowResTexture.height != lowResH) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:std::max(1u, lowResW) height:std::max(1u, lowResH) mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        out->lowResTexture = [out->device newTextureWithDescriptor:td];
+    }
 
-    ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), commandBuffer, renderEncoder);
-    [renderEncoder endEncoding];
+    MTLRenderPassDescriptor *lowResRPD = [MTLRenderPassDescriptor renderPassDescriptor];
+    lowResRPD.colorAttachments[0].texture = out->lowResTexture;
+    lowResRPD.colorAttachments[0].loadAction = MTLLoadActionClear;
+    lowResRPD.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.03, 1.0); 
+    lowResRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    id<MTLRenderCommandEncoder> volumeEncoder = [commandBuffer renderCommandEncoderWithDescriptor:lowResRPD];
+    [volumeEncoder setRenderPipelineState:out->renderPSO];
+    [volumeEncoder setFragmentBuffer:out->uniformBuffers[out->currentBufferIndex] offset:0 atIndex:0];
+    [volumeEncoder setFragmentTexture:out->voxelTexture atIndex:0]; 
+    [volumeEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [volumeEncoder endEncoding];
+
+    id<CAMetalDrawable> drawable = [out->metalLayer nextDrawable];
+    if (drawable) {
+        MTLRenderPassDescriptor *fullResRPD = [MTLRenderPassDescriptor renderPassDescriptor];
+        fullResRPD.colorAttachments[0].texture = drawable.texture;
+        fullResRPD.colorAttachments[0].loadAction = MTLLoadActionClear;
+        fullResRPD.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        fullResRPD.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        ImGui_ImplMetal_NewFrame(fullResRPD); 
+        id<MTLRenderCommandEncoder> finalEncoder = [commandBuffer renderCommandEncoderWithDescriptor:fullResRPD];
+        [finalEncoder setRenderPipelineState:out->upscalePSO];
+        [finalEncoder setFragmentTexture:out->lowResTexture atIndex:0];
+        [finalEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), commandBuffer, finalEncoder);
+        [finalEncoder endEncoding];
+        [commandBuffer presentDrawable:drawable];
+    }
 
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         dispatch_semaphore_signal(out->inFlightSemaphore);
     }];
-
-    [commandBuffer presentDrawable:drawable];
     [commandBuffer commit];
 }
 ```
-
+---
+For the Current code, can you go through the scientific part related to maths, quantum physics, quantum chemistry and figure out how accurate the code is. Also what can we do to make it more accurate yet computationally not so expensive, something along the lines of Post-Hartree-Fock and Density Functional Theory. Use the internet for researching. Thorughly go through the code and anlyse it properly for this. Explain (no code)

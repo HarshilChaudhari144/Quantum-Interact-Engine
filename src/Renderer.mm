@@ -17,7 +17,7 @@
 static const int kMaxBuffersInFlight = 3;
 static const int kMaxBasisFunctions = 64; 
 static const float kInternalScale = 0.5f;   // Resolution Scaling
-static const int kVoxelRes = 256;           // 3D Grid Resolution (128x128x128)
+static const int kVoxelRes = 128;           // 3D Grid Resolution
 
 struct RendererImpl {
     id<MTLDevice> device;
@@ -91,7 +91,7 @@ MetalRenderer::MetalRenderer(GLFWwindow* window) {
     // 3. Voxelize Compute Pipeline
     out->voxelizePSO = [out->device newComputePipelineStateWithFunction:[library newFunctionWithName:@"voxelize_comp"] error:&error];
 
-    // 4. Create 3D Texture (FIXED INITIALIZATION)
+    // 4. Create 3D Texture
     MTLTextureDescriptor *vtd = [MTLTextureDescriptor new];
     vtd.textureType = MTLTextureType3D;
     vtd.pixelFormat = MTLPixelFormatR32Float;
@@ -99,8 +99,7 @@ MetalRenderer::MetalRenderer(GLFWwindow* window) {
     vtd.height = kVoxelRes;
     vtd.depth = kVoxelRes;
     vtd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
-    vtd.storageMode = MTLStorageModePrivate; // Optimal for GPU-only access
-    
+    vtd.storageMode = MTLStorageModePrivate; 
     out->voxelTexture = [out->device newTextureWithDescriptor:vtd];
 
     for(int i=0; i<kMaxBuffersInFlight; i++) {
@@ -128,8 +127,6 @@ void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) 
     // --- 1. Update Grid Bounds and Uniforms ---
     GlobalUniforms updatedUniforms = uniforms;
     updatedUniforms.resolutionScale = kInternalScale;
-    // updatedUniforms.gridMin = simd_make_float4(-6.0f, -6.0f, -6.0f, 1.0f);
-    // updatedUniforms.gridMax = simd_make_float4( 6.0f,  6.0f,  6.0f, 1.0f);
     updatedUniforms.gridMin = simd_make_float4(-12.0f, -12.0f, -12.0f, 1.0f);
     updatedUniforms.gridMax = simd_make_float4( 12.0f,  12.0f,  12.0f, 1.0f);
     memcpy(out->uniformBuffers[out->currentBufferIndex].contents, &updatedUniforms, sizeof(GlobalUniforms));
@@ -139,18 +136,31 @@ void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) 
         size_t copySize = std::min(gpuBasis.size(), (size_t)kMaxBasisFunctions) * sizeof(GPUBasisFunction);
         memcpy(out->basisBufferPool[out->currentBufferIndex].contents, gpuBasis.data(), copySize);
     }
+
+    // --- 2. Update Matrix Data (UHF AGGREGATION) ---
     size_t N = mol.basisSet.size();
     if (N > 0 && N <= kMaxBasisFunctions) {
         float* matrixPtr = (float*)out->matrixBuffers[out->currentBufferIndex].contents;
-        const Eigen::MatrixXf& source = (uniforms.viewMode == 0) ? mol.coefficientMatrix : mol.densityMatrix;
-        for(size_t i = 0; i < N; ++i)
-            for(size_t j = 0; j < N; ++j)
-                matrixPtr[i * N + j] = (i < N && j < N) ? source(i, j) : 0.0f;
+        
+        if (uniforms.viewMode == 0) {
+            // MO Mode: Default to Alpha Coefficients
+            const Eigen::MatrixXf& source = mol.coefficientMatrixAlpha;
+            for(size_t i = 0; i < N; ++i)
+                for(size_t j = 0; j < N; ++j)
+                    matrixPtr[i * N + j] = source(i, j);
+        } else {
+            // Total Density Mode: Sum Alpha and Beta densities
+            for(size_t i = 0; i < N; ++i) {
+                for(size_t j = 0; j < N; ++j) {
+                    matrixPtr[i * N + j] = mol.densityMatrixAlpha(i, j) + mol.densityMatrixBeta(i, j);
+                }
+            }
+        }
     }
 
     id<MTLCommandBuffer> commandBuffer = [out->commandQueue commandBuffer];
 
-    // --- 2. Check if re-voxelization is needed ---
+    // --- 3. UHF Voxelization Trigger ---
     int currentSelectedIdx = (uniforms.viewMode == 0) ? uniforms.selectedMO : uniforms.selectedAO;
     bool stateChanged = (mol.geometryVersion != out->lastGeoVersion) || 
                         (uniforms.viewMode != out->lastViewMode) || 
@@ -174,7 +184,7 @@ void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) 
         out->lastSelectedIdx = currentSelectedIdx;
     }
 
-    // --- 3. Render Pass 1: Raymarching (Using 3D Texture) ---
+    // --- 4. Render Passes ---
     CGSize layerSize = out->metalLayer.drawableSize;
     uint32_t lowResW = (uint32_t)(layerSize.width * kInternalScale);
     uint32_t lowResH = (uint32_t)(layerSize.height * kInternalScale);
@@ -198,7 +208,6 @@ void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) 
     [volumeEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [volumeEncoder endEncoding];
 
-    // --- 4. Render Pass 2: Final Blit & UI ---
     id<CAMetalDrawable> drawable = [out->metalLayer nextDrawable];
     if (drawable) {
         MTLRenderPassDescriptor *fullResRPD = [MTLRenderPassDescriptor renderPassDescriptor];

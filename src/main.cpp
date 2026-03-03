@@ -71,7 +71,8 @@ void solve_current_theory() {
     if (currentTheory == 0) {
         Solver::solveEHT(mol);
     } else {
-        Solver::solveRHF(mol);
+        // Updated to call the UHF solver
+        Solver::solveUHF(mol);
     }
 }
 
@@ -115,16 +116,19 @@ int main() {
     MetalRenderer renderer(window);
 
     // mol.addAtom("C", simd_make_float3(0, 0, 0));
+
     // mol.addAtom("C", simd_make_float3( 0.000f,  0.000f,  0.000f));
     // mol.addAtom("H", simd_make_float3( 0.629f,  0.629f,  0.629f));
     // mol.addAtom("H", simd_make_float3( 0.629f, -0.629f, -0.629f));
     // mol.addAtom("H", simd_make_float3(-0.629f,  0.629f, -0.629f));
     // mol.addAtom("H", simd_make_float3(-0.629f, -0.629f,  0.629f));
+
     // mol.addAtom("O", simd_make_float3( 0.0000f,  0.0000f,  0.0000f));
     // mol.addAtom("H", simd_make_float3( 0.0000f,  0.9584f,  0.0000f));
     // mol.addAtom("H", simd_make_float3( 0.9264f, -0.2403f,  0.0000f));
-    mol.addAtom("O", simd_make_float3(0.000f, 0.000f, 0.000f));
-    mol.addAtom("O", simd_make_float3(1.207f, 0.000f, 0.000f));
+
+    // mol.addAtom("O", simd_make_float3(0.000f, 0.000f, 0.000f));
+    // mol.addAtom("O", simd_make_float3(1.207f, 0.000f, 0.000f));
 
     // // Carbon Ring
     // mol.addAtom("C", simd_make_float3( 1.397f,  0.000f,  0.000f));
@@ -141,6 +145,16 @@ int main() {
     // mol.addAtom("H", simd_make_float3(-2.481f,  0.000f,  0.000f));
     // mol.addAtom("H", simd_make_float3(-1.241f, -2.149f,  0.000f));
     // mol.addAtom("H", simd_make_float3( 1.241f, -2.149f,  0.000f));
+
+    // // Add Oxygen and Hydrogen (Distance ~0.96 Angstroms)
+    // mol.addAtom("O", simd_make_float3(0.0000f, 0.0000f, 0.0000f));
+    // mol.addAtom("H", simd_make_float3(0.0000f, 0.9600f, 0.0000f));
+    // // Configure as a Radical
+    // // Charge = 0 (Neutral OH)
+    // // Multiplicity = 2 (Doublet / Radical)
+    // mol.assignElectrons(0, 2); 
+
+
     solve_current_theory();
 
     while (!glfwWindowShouldClose(window)) {
@@ -162,14 +176,15 @@ int main() {
         ImGui::Begin("Quantum Chemistry Control");
 
         if (ImGui::CollapsingHeader("Solver Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
-            const char* theories[] = { "Extended Hückel (Fast)", "Hartree-Fock (Accurate)" };
+            const char* theories[] = { "Extended Hückel (Fast)", "Unrestricted HF (Accurate)" };
             if (ImGui::Combo("Theory Mode", &currentTheory, theories, 2)) {
                 solve_current_theory();
             }
             
             if (currentTheory == 1) {
-                if (mol.isRHFConverged) 
-                    ImGui::TextColored(ImVec4(0, 1, 0, 1), "STATUS: RHF Converged");
+                // Updated to use the new 'isConverged' flag from Physics.hpp
+                if (mol.isConverged) 
+                    ImGui::TextColored(ImVec4(0, 1, 0, 1), "STATUS: UHF Converged");
                 else 
                     ImGui::TextColored(ImVec4(1, 0, 0, 1), "STATUS: Unconverged");
                 ImGui::Text("Last Delta E: %.8f", mol.lastDeltaE);
@@ -183,6 +198,32 @@ int main() {
             int maxIdx = (int)mol.basisSet.size() - 1;
             if (currentViewMode == 0) {
                 ImGui::SliderInt("MO Index", &selectedMOIdx, 0, std::max(0, maxIdx));
+
+                // --- NEW: Orbital Energy List ---
+                ImGui::TextColored(ImVec4(1, 1, 0, 1), "Orbital Energy Levels (Alpha):");
+                ImGui::BeginChild("EnergyList", ImVec2(0, 150), true);
+                for (int i = 0; i < (int)mol.orbitalEnergiesAlpha.size(); ++i) {
+                    float energy = mol.orbitalEnergiesAlpha[i];
+                    
+                    // Highlight the currently selected MO
+                    bool isSelected = (i == selectedMOIdx);
+                    
+                    // Color code: Occupied (Greenish) vs Virtual (Grey/Blue)
+                    ImVec4 color = (i < mol.numAlpha) ? ImVec4(0.4f, 1.0f, 0.4f, 1.0f) : ImVec4(0.7f, 0.7f, 1.0f, 1.0f);
+                    
+                    if (isSelected) ImGui::Selectable("##hidden", true); // Visual highlight bar
+                    ImGui::SameLine();
+                    
+                    ImGui::TextColored(color, "MO %d: %.3f eV %s", 
+                        i, energy, (i < mol.numAlpha ? "[OCC]" : "[VIR]"));
+                }
+                ImGui::EndChild();
+
+                // Display HOMO-LUMO Gap if applicable
+                if (mol.numAlpha > 0 && mol.numAlpha < (int)mol.orbitalEnergiesAlpha.size()) {
+                    float gap = mol.orbitalEnergiesAlpha[mol.numAlpha] - mol.orbitalEnergiesAlpha[mol.numAlpha - 1];
+                    ImGui::Text("HOMO-LUMO Gap: %.3f eV", gap);
+                }
             } else if (currentViewMode == 2) {
                 ImGui::SliderInt("AO Index", &selectedAOIdx, 0, std::max(0, maxIdx));
                 if (maxIdx >= 0 && selectedAOIdx < (int)mol.basisSet.size()) {

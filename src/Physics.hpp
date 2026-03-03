@@ -13,7 +13,6 @@ struct GaussianPrimitive {
 };
 
 // ShellType expanded to include d-orbitals (l=2)
-// Indices 4-8 represent the 5 components of the d-shell
 enum class ShellType { 
     S = 0, 
     Px = 1, Py = 2, Pz = 3,
@@ -45,11 +44,23 @@ public:
     std::vector<Atom> atoms;
     std::vector<BasisFunction> basisSet;
 
-    // --- Quantum Matrices (Eigen) ---
-    Eigen::MatrixXf densityMatrix;     // P
-    Eigen::MatrixXf coefficientMatrix; // C
-    Eigen::MatrixXf overlapMatrix;     // S
+    // --- Quantum Matrices (UHF Dual-Spin System) ---
+    Eigen::MatrixXf overlapMatrix;        // S (Shared by both spins)
     
+    Eigen::MatrixXf densityMatrixAlpha;   // P_alpha
+    Eigen::MatrixXf densityMatrixBeta;    // P_beta
+    
+    Eigen::MatrixXf coefficientMatrixAlpha; // C_alpha
+    Eigen::MatrixXf coefficientMatrixBeta;  // C_beta
+
+    // --- Orbital Energies (in eV) ---
+    std::vector<float> orbitalEnergiesAlpha;
+    std::vector<float> orbitalEnergiesBeta;
+    
+    // --- Spin State ---
+    int numAlpha = 0;
+    int numBeta = 0;
+
     // --- Energy State ---
     float totalEnergy = 0.0f;
     float nuclearEnergy = 0.0f;
@@ -57,7 +68,7 @@ public:
     
     // --- Lifecycle/Sync Flags ---
     uint32_t geometryVersion = 0;
-    bool isRHFConverged = false;
+    bool isConverged = false;      // Renamed from isRHFConverged
     int lastIterationCount = 0;   
     float lastDeltaE = 0.0f;      
 
@@ -69,6 +80,9 @@ public:
     
     std::vector<GPUBasisFunction> getGPUBasisData() const;
     int getTotalElectrons() const;
+    
+    // Helper to automatically assign electrons to alpha/beta based on total charge
+    void assignElectrons(int charge = 0, int multiplicity = 1);
 
 private:
     void addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx);

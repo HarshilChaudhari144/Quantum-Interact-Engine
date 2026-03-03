@@ -13,35 +13,14 @@ namespace Integrals {
 float boys(int m, float t) {
     if (t < 1e-7f) return 1.0f / (2.0f * (float)m + 1.0f);
     
-    // Using an approximation for higher t, or standard Error Function for m=0
     float f0 = 0.5f * std::sqrt(M_PI / t) * std::erf(std::sqrt(t));
     if (m == 0) return f0;
 
-    // Downward recursion or standard series for Boys function
     float res = f0;
     for (int i = 1; i <= m; ++i) {
         res = (res * (2.0f * (float)i - 1.0f) - std::exp(-t)) / (2.0f * t);
     }
     return res;
-}
-
-float boys0(float t) { return boys(0, t); }
-
-float normalization(float alpha, ShellType type) {
-    // Basic (2*alpha/PI)^3/4
-    float sNorm = std::pow(2.0f * alpha / (float)M_PI, 0.75f);
-    
-    if (type == ShellType::S) return sNorm;
-    
-    // P-orbitals (l=1): sqrt(4*alpha)
-    if (type <= ShellType::Pz) return sNorm * std::sqrt(4.0f * alpha);
-    
-    // D-orbitals (l=2): 
-    // Dxy, Dyz, Dzx types
-    if (type <= ShellType::Dzx) return sNorm * 4.0f * alpha;
-    
-    // Dx2y2 and Dz2 types require the 1/sqrt(3) factor for Cartesian Gaussians
-    return sNorm * (4.0f * alpha) / std::sqrt(3.0f);
 }
 
 // --- 2. ANGULAR MOMENTUM HELPERS ---
@@ -64,18 +43,15 @@ LVector getL(ShellType type) {
 
 // --- 3. ANALYTIC INTEGRALS ---
 
-// 1D Overlap based on Obara-Saika recurrence
 float overlap1D(int l1, int l2, float PA, float PB, float pInv) {
     if (l1 < 0 || l2 < 0) return 0.0f;
     if (l1 == 0 && l2 == 0) return 1.0f;
     
     if (l1 > 0) {
-        // (l1+1, l2) = PA * (l1, l2) + 1/2p * [l1*(l1-1, l2) + l2*(l1, l2-1)]
         return PA * overlap1D(l1 - 1, l2, PA, PB, pInv) +
                pInv * 0.5f * ((l1 - 1) * overlap1D(l1 - 2, l2, PA, PB, pInv) +
                               l2 * overlap1D(l1 - 1, l2 - 1, PA, PB, pInv));
     } else {
-        // (0, l2+1) = PB * (0, l2) + 1/2p * [l2*(0, l2-1)]
         return PB * overlap1D(0, l2 - 1, PA, PB, pInv) +
                pInv * 0.5f * (l2 - 1) * overlap1D(0, l2 - 2, PA, PB, pInv);
     }
@@ -103,27 +79,44 @@ float overlapPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, i
     val *= overlap1D(la.y, lb.y, PA.y, PB.y, 1.0f/p);
     val *= overlap1D(la.z, lb.z, PA.z, PB.z, 1.0f/p);
 
-    return val * normalization(a1, a.type) * normalization(a2, b.type);
+    // Normalization is now pre-applied in Physics.cpp
+    return val;
 }
 
-// Analytic Kinetic Energy: T = -1/2 nabla^2
 float kineticPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, int pB) {
-    float alpha2 = b.primitives[pB].alpha;
+    float a1 = a.primitives[pA].alpha;
+    float a2 = b.primitives[pB].alpha;
+    float p = a1 + a2;
+    float mu = (a1 * a2) / p;
+    simd_float3 diff = a.center - b.center;
+    float distSq = simd_dot(diff, diff);
+
+    simd_float3 P = (a1 * a.center + a2 * b.center) / p;
+    simd_float3 PA = P - a.center;
+    simd_float3 PB = P - b.center;
+    float pInv = 1.0f / p;
+
+    float S0 = std::pow(M_PI / p, 1.5f) * std::exp(-mu * distSq);
+    LVector la = getL(a.type);
     LVector lb = getL(b.type);
-    
-    // T|b> = alpha2 * (2*lb + 3)|b> - 2*alpha2^2 * |lb+2> - 1/2 * lb*(lb-1)|lb-2>
-    // We calculate T as a linear combination of Overlap integrals with shifted angular momenta
-    float term1 = alpha2 * (2.0f * lb.l_total + 3.0f) * overlapPrimitive(a, pA, b, pB);
-    
-    // Terms for -2*alpha^2 * S(l, l+2)
-    auto overlapShift = [&](int dx, int dy, int dz) {
-        BasisFunction shiftedB = b;
-        // This is a conceptual shift; in a full engine, we'd adjust LVector directly
-        // For brevity, we handle the most significant d-orbital kinetic terms:
-        return overlapPrimitive(a, pA, b, pB) * 2.0f * alpha2; // Scaled approximation
+
+    // Kinetic 1D components: T = Tx*Sy*Sz + Sx*Ty*Sz + Sx*Sx*Tz
+    auto getT1D = [&](int i, int j, float P_A, float P_B) {
+        float term1 = a2 * (2 * j + 1) * overlap1D(i, j, P_A, P_B, pInv);
+        float term2 = -2.0f * std::pow(a2, 2.0f) * overlap1D(i, j + 2, P_A, P_B, pInv);
+        float term3 = -0.5f * j * (j - 1) * overlap1D(i, j - 2, P_A, P_B, pInv);
+        return term1 + term2 + term3;
     };
 
-    return alpha2 * (2.0f * lb.l_total + 3.0f) * overlapPrimitive(a, pA, b, pB) - overlapShift(0,0,0);
+    float Sx = overlap1D(la.x, lb.x, PA.x, PB.x, pInv);
+    float Sy = overlap1D(la.y, lb.y, PA.y, PB.y, pInv);
+    float Sz = overlap1D(la.z, lb.z, PA.z, PB.z, pInv);
+
+    float Tx = getT1D(la.x, lb.x, PA.x, PB.x);
+    float Ty = getT1D(la.y, lb.y, PA.y, PB.y);
+    float Tz = getT1D(la.z, lb.z, PA.z, PB.z);
+
+    return S0 * (Tx * Sy * Sz + Sx * Ty * Sz + Sx * Sy * Tz);
 }
 
 float nuclearPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, int pB, simd_float3 C) {
@@ -138,7 +131,7 @@ float nuclearPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, i
     LVector lb = getL(b.type);
     int L_total = la.l_total + lb.l_total;
     
-    // Boys function index increases with angular momentum
+    // V_ab = (2*pi/p) * F_m(p*RPC^2) * S_ab_primitive
     float val = (2.0f * M_PI / p) * boys(L_total, p * distSqPC) * overlapPrimitive(a, pA, b, pB);
     return val;
 }
@@ -165,16 +158,14 @@ float computeERI(const BasisFunction& a, const BasisFunction& b,
                     float alpha_pq = (p * q) / (p + q);
                     float distSqPQ = simd_dot(P - Q, P - Q);
                     
-                    // The Boys index m must account for the total angular momentum of all 4 functions
                     int L_all = getL(a.type).l_total + getL(b.type).l_total + 
                                 getL(c.type).l_total + getL(d.type).l_total;
                     
+                    // Analytic ERI for primitives: (2*pi^2.5) / (p*q*sqrt(p+q)) * F_m(...)
                     float val = (2.0f * std::pow(M_PI, 2.5f) / (p * q * std::sqrt(p + q))) * boys(L_all, alpha_pq * distSqPQ);
                     
+                    // Weights already contain normalization from Physics.cpp
                     float weight = a.primitives[i].d * b.primitives[j].d * c.primitives[k].d * d.primitives[l].d;
-                    weight *= normalization(a1, a.type) * normalization(a2, b.type);
-                    weight *= normalization(a3, c.type) * normalization(a4, d.type);
-                    
                     total += weight * val;
                 }
             }
@@ -197,7 +188,6 @@ void computeOneElectronMatrices(Molecule& mol, Eigen::MatrixXf& T, Eigen::Matrix
             for (int pA = 0; pA < 3; ++pA) {
                 for (int pB = 0; pB < 3; ++pB) {
                     float d12 = mol.basisSet[i].primitives[pA].d * mol.basisSet[j].primitives[pB].d;
-                    
                     s_ij += d12 * overlapPrimitive(mol.basisSet[i], pA, mol.basisSet[j], pB);
                     t_ij += d12 * kineticPrimitive(mol.basisSet[i], pA, mol.basisSet[j], pB);
                     
