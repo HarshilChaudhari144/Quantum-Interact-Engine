@@ -5,13 +5,18 @@
 
 namespace Integrals {
     // Phase 1: 1-Electron Matrices (T: Kinetic, V: Potential)
-    // Now internally uses analytic OS recursion for all L-levels.
     void computeOneElectronMatrices(Molecule& mol, Eigen::MatrixXf& T, Eigen::MatrixXf& V);
     
+    // --- NEW: Schwarz Screening Precomputation ---
+    void computeSchwarzBounds(Molecule& mol);
+
     // Phase 2: 2-Electron Repulsion (ERI)
-    // Calculates the (mu nu | lambda sigma) integral using Boys function recursion.
     float computeERI(const BasisFunction& a, const BasisFunction& b, 
                     const BasisFunction& c, const BasisFunction& d);
+
+    // --- NEW: Density Fitting (RI) 2-Center and 3-Center ERIs ---
+    float computeERI3(const BasisFunction& a, const BasisFunction& b, const AuxiliaryBasisFunction& P);
+    float computeERI2(const AuxiliaryBasisFunction& P, const AuxiliaryBasisFunction& Q);
 
     // --- Mathematical Helpers ---
 
@@ -52,6 +57,12 @@ namespace Integrals {
     // Calculates the N constant required for <phi|phi> = 1
     // Handles Cartesian normalization for S, P, and D types.
     float normalization(float alpha, ShellType type);
+
+    // --- NEW: DFT Exchange-Correlation (XC) Evaluators ---
+    // Evaluates the Local Density Approximation (LDA) Exchange component
+    float evaluateSlaterExchange(float density);
+    // Evaluates the Local Density Approximation (LDA) VWN Correlation component
+    float evaluateVWNCorrelation(float density);
 }
 
 #endif

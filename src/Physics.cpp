@@ -10,30 +10,16 @@
 // Helper to calculate the normalization constant for a specific primitive Gaussian.
 // This ensures <phi|phi> = 1 for the primitive before contraction.
 static float calculatePrimitiveNorm(float alpha, ShellType type) {
-    // Basic S-orbital normalization: (2*alpha/pi)^(3/4)
     float sNorm = std::pow(2.0f * alpha / (float)M_PI, 0.75f);
-    
-    // Adjust based on angular momentum (l)
     switch (type) {
-        case ShellType::S:
-            return sNorm;
-        case ShellType::Px:
-        case ShellType::Py:
-        case ShellType::Pz:
-            // P-orbitals (l=1): Multiply by sqrt(4*alpha)
+        case ShellType::S: return sNorm;
+        case ShellType::Px: case ShellType::Py: case ShellType::Pz:
             return sNorm * std::sqrt(4.0f * alpha);
-        case ShellType::Dxx:
-        case ShellType::Dyy:
-        case ShellType::Dzz:
-            // Cartesian pure quadratic D-orbitals (xx, yy, zz) require 1/sqrt(3) scaling
+        case ShellType::Dxx: case ShellType::Dyy: case ShellType::Dzz:
             return sNorm * (4.0f * alpha) / std::sqrt(3.0f);
-        case ShellType::Dxy:
-        case ShellType::Dxz:
-        case ShellType::Dyz:
-            // Cartesian cross D-orbitals (xy, xz, yz)
+        case ShellType::Dxy: case ShellType::Dxz: case ShellType::Dyz:
             return sNorm * (4.0f * alpha);
-        default:
-            return sNorm;
+        default: return sNorm;
     }
 }
 
@@ -44,9 +30,7 @@ void Molecule::addAtom(std::string element, simd_float3 pos) {
     else if (element == "O") z = 8;
     else if (element == "Kr") z = 36;
     
-    // Convert incoming Angstroms directly to Atomic Units (Bohrs)
     simd_float3 posBohr = pos * ANGSTROM_TO_BOHR;
-    
     atoms.push_back({element, posBohr, z});
     
     geometryVersion++;
@@ -59,31 +43,22 @@ void Molecule::addAtom(std::string element, simd_float3 pos) {
 
 void Molecule::updateAtomPosition(int index, simd_float3 newPos) {
     if (index >= 0 && index < (int)atoms.size()) {
-        // Convert incoming Angstroms directly to Atomic Units (Bohrs)
         simd_float3 posBohr = newPos * ANGSTROM_TO_BOHR;
-        
         atoms[index].position = posBohr;
+        
         geometryVersion++;
         isConverged = false;
         
-        for (auto& bf : basisSet) {
-            if (bf.atomIndex == index) {
-                bf.center = posBohr;
-            }
-        }
+        buildBasisSet(); // Rebuild entirely to update all grids and aux sets
         calculateNuclearRepulsion();
     }
 }
 
 void Molecule::assignElectrons(int charge, int multiplicity) {
     int totalElectrons = getTotalElectrons() - charge;
-    
-    // Auto-correct multiplicity if an impossible physical state is requested
-    // (Multiplicity and Total Electrons must have opposite even/odd parity)
     if ((totalElectrons % 2) == (multiplicity % 2)) {
         multiplicity = (totalElectrons % 2 == 0) ? 1 : 2; 
     }
-    
     numAlpha = (totalElectrons + multiplicity - 1) / 2;
     numBeta = totalElectrons - numAlpha;
 }
@@ -91,7 +66,11 @@ void Molecule::assignElectrons(int charge, int multiplicity) {
 void Molecule::buildBasisSet() {
     basisSet.clear();
     for (int i = 0; i < (int)atoms.size(); ++i) {
-        addSTO3G(atoms[i].atomicNumber, atoms[i].position, i);
+        if (currentBasis == BasisType::SIX_31G) {
+            add631G(atoms[i].atomicNumber, atoms[i].position, i);
+        } else {
+            addSTO3G(atoms[i].atomicNumber, atoms[i].position, i);
+        }
     }
 
     long N = (long)basisSet.size();
@@ -102,6 +81,59 @@ void Molecule::buildBasisSet() {
         coefficientMatrixBeta = Eigen::MatrixXf::Identity(N, N);
         overlapMatrix = Eigen::MatrixXf::Identity(N, N);
     }
+    
+    // --- NEW: Generate Advanced Sub-Systems ---
+    buildAuxiliaryBasis();
+    buildIntegrationGrid();
+}
+
+void Molecule::buildAuxiliaryBasis() {
+    auxiliaryBasisSet.clear();
+    auto add_aux = [&](int atomIdx, simd_float3 pos, ShellType type, float alpha) {
+        float norm_d = calculatePrimitiveNorm(alpha, type);
+        auxiliaryBasisSet.push_back({pos, type, {{alpha, norm_d}}, atomIdx});
+    };
+
+    // Even-tempered auxiliary basis for RI Density Fitting
+    float alphas[] = { 10.0f, 2.5f, 0.6f, 0.15f };
+    for (int i = 0; i < (int)atoms.size(); ++i) {
+        simd_float3 p = atoms[i].position;
+        for (float alpha : alphas) {
+            add_aux(i, p, ShellType::S, alpha);
+            add_aux(i, p, ShellType::Px, alpha);
+            add_aux(i, p, ShellType::Py, alpha);
+            add_aux(i, p, ShellType::Pz, alpha);
+        }
+    }
+}
+
+void Molecule::buildIntegrationGrid() {
+    integrationGrid.clear();
+    
+    // Basic Euler-Maclaurin radial + Octahedral angular quadrature.
+    // (A full DFT engine replaces this with a 302-point Lebedev-Laikov grid).
+    const int numRadial = 25; 
+    const float R_max = 5.0f; // Limit integration boundary in bohrs
+    
+    simd_float3 angularPoints[6] = {
+        {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+    };
+    float angularWeight = (4.0f * M_PI) / 6.0f;
+
+    for (const auto& atom : atoms) {
+        for (int i = 1; i <= numRadial; ++i) {
+            float r = R_max * (float)i / (float)numRadial;
+            float radialWeight = (R_max / numRadial) * (r * r); // Jacobian: r^2 dr
+
+            for (int j = 0; j < 6; ++j) {
+                simd_float3 pos = atom.position + angularPoints[j] * r;
+                // Basic grid weight mapping.
+                // Full implementation would apply Becke partitioning weights here.
+                float w = radialWeight * angularWeight;
+                integrationGrid.push_back({pos, w});
+            }
+        }
+    }
 }
 
 void Molecule::calculateNuclearRepulsion() {
@@ -109,29 +141,20 @@ void Molecule::calculateNuclearRepulsion() {
     for (size_t i = 0; i < atoms.size(); ++i) {
         for (size_t j = i + 1; j < atoms.size(); ++j) {
             simd_float3 diff = atoms[i].position - atoms[j].position;
-            float dist = simd_length(diff); // Distance is natively in Bohrs now
+            float dist = simd_length(diff);
             if (dist > 1e-6f) {
                 energy += (float)(atoms[i].atomicNumber * atoms[j].atomicNumber) / dist;
             }
         }
     }
-    nuclearEnergy = energy; // Naturally results in Hartrees
+    nuclearEnergy = energy; 
     totalEnergy = nuclearEnergy + electronicEnergy;
 }
 
 void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
     auto add_shell = [&](ShellType type, std::vector<GaussianPrimitive> prims) {
-        // Pre-normalize the contraction coefficients
-        for (auto& p : prims) {
-            p.d *= calculatePrimitiveNorm(p.alpha, type);
-        }
-
-        BasisFunction bf;
-        bf.center = pos; // Pos is already in Bohrs from addAtom
-        bf.atomIndex = atomIdx;
-        bf.type = type;
-        bf.primitives = prims;
-        basisSet.push_back(bf);
+        for (auto& p : prims) p.d *= calculatePrimitiveNorm(p.alpha, type);
+        basisSet.push_back({pos, type, prims, atomIdx});
     };
 
     if (atomicNumber == 1) {
@@ -145,9 +168,7 @@ void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
         add_shell(ShellType::S, {{s2_alpha, -0.09996f}, {s2_alpha*0.18f, 0.39951f}, {s2_alpha*0.045f, 0.73603f}});
         
         std::vector<GaussianPrimitive> pPrims = {{s2_alpha, 0.15591f}, {s2_alpha*0.18f, 0.60768f}, {s2_alpha*0.045f, 0.39195f}};
-        add_shell(ShellType::Px, pPrims);
-        add_shell(ShellType::Py, pPrims);
-        add_shell(ShellType::Pz, pPrims);
+        add_shell(ShellType::Px, pPrims); add_shell(ShellType::Py, pPrims); add_shell(ShellType::Pz, pPrims);
     }
     else if (atomicNumber == 36) {
         float a1s = 2600.0f, a2sp = 550.0f, a3sp = 120.0f, a3d = 52.0f, a4sp = 3.8f;
@@ -161,18 +182,51 @@ void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
         std::vector<GaussianPrimitive> p3Prims = {{a3sp, 0.20f}, {a3sp*0.25f, 0.65f}, {a3sp*0.08f, 0.45f}};
         add_shell(ShellType::Px, p3Prims); add_shell(ShellType::Py, p3Prims); add_shell(ShellType::Pz, p3Prims);
         
-        // Spawn 6 Pure Cartesian D-Orbitals
         std::vector<GaussianPrimitive> d3Prims = {{a3d, 0.31f}, {a3d*0.25f, 0.58f}, {a3d*0.08f, 0.21f}};
-        add_shell(ShellType::Dxx, d3Prims);
-        add_shell(ShellType::Dyy, d3Prims);
-        add_shell(ShellType::Dzz, d3Prims);
-        add_shell(ShellType::Dxy, d3Prims);
-        add_shell(ShellType::Dxz, d3Prims);
-        add_shell(ShellType::Dyz, d3Prims);
+        add_shell(ShellType::Dxx, d3Prims); add_shell(ShellType::Dyy, d3Prims); add_shell(ShellType::Dzz, d3Prims);
+        add_shell(ShellType::Dxy, d3Prims); add_shell(ShellType::Dxz, d3Prims); add_shell(ShellType::Dyz, d3Prims);
         
         add_shell(ShellType::S, {{a4sp, -0.20f}, {a4sp*0.25f, 0.50f}, {a4sp*0.08f, 0.85f}});
         std::vector<GaussianPrimitive> p4Prims = {{a4sp, 0.25f}, {a4sp*0.25f, 0.70f}, {a4sp*0.08f, 0.55f}};
         add_shell(ShellType::Px, p4Prims); add_shell(ShellType::Py, p4Prims); add_shell(ShellType::Pz, p4Prims);
+    }
+}
+
+void Molecule::add631G(int atomicNumber, simd_float3 pos, int atomIdx) {
+    auto add_shell = [&](ShellType type, std::vector<GaussianPrimitive> prims) {
+        for (auto& p : prims) p.d *= calculatePrimitiveNorm(p.alpha, type);
+        basisSet.push_back({pos, type, prims, atomIdx});
+    };
+
+    if (atomicNumber == 1) { // Hydrogen 6-31G
+        add_shell(ShellType::S, {{18.7311f, 0.03349f}, {2.82539f, 0.23473f}, {0.64012f, 0.81376f}}); // Inner (3)
+        add_shell(ShellType::S, {{0.16128f, 1.0f}}); // Outer (1)
+    } 
+    else if (atomicNumber == 6) { // Carbon 6-31G
+        add_shell(ShellType::S, {{3047.52f, 0.00183f}, {457.369f, 0.01404f}, {103.948f, 0.06884f}, 
+                                 {29.2101f, 0.23218f}, {9.28666f, 0.46794f}, {3.16392f, 0.36231f}}); // Core 1s
+        
+        std::vector<GaussianPrimitive> sp_s = {{7.86827f, -0.11933f}, {1.88128f, -0.16085f}, {0.54425f, 1.14345f}};
+        std::vector<GaussianPrimitive> sp_p = {{7.86827f, 0.06900f}, {1.88128f, 0.31642f}, {0.54425f, 0.74431f}};
+        add_shell(ShellType::S, sp_s); // Inner 2s
+        add_shell(ShellType::Px, sp_p); add_shell(ShellType::Py, sp_p); add_shell(ShellType::Pz, sp_p); // Inner 2p
+        
+        add_shell(ShellType::S, {{0.16871f, 1.0f}}); // Outer 2s
+        add_shell(ShellType::Px, {{0.16871f, 1.0f}}); add_shell(ShellType::Py, {{0.16871f, 1.0f}}); add_shell(ShellType::Pz, {{0.16871f, 1.0f}}); // Outer 2p
+    } 
+    else if (atomicNumber == 8) { // Oxygen 6-31G
+        add_shell(ShellType::S, {{5484.67f, 0.00183f}, {825.235f, 0.01395f}, {188.047f, 0.06844f}, 
+                                 {52.9645f, 0.23271f}, {16.8975f, 0.47019f}, {5.79742f, 0.35852f}}); // Core 1s
+        
+        std::vector<GaussianPrimitive> sp_s = {{15.5396f, -0.11448f}, {3.59993f, -0.16540f}, {1.01376f, 1.14810f}};
+        std::vector<GaussianPrimitive> sp_p = {{15.5396f, 0.06606f}, {3.59993f, 0.31060f}, {1.01376f, 0.74970f}};
+        add_shell(ShellType::S, sp_s); // Inner 2s
+        add_shell(ShellType::Px, sp_p); add_shell(ShellType::Py, sp_p); add_shell(ShellType::Pz, sp_p); // Inner 2p
+        
+        add_shell(ShellType::S, {{0.27001f, 1.0f}}); // Outer 2s
+        add_shell(ShellType::Px, {{0.27001f, 1.0f}}); add_shell(ShellType::Py, {{0.27001f, 1.0f}}); add_shell(ShellType::Pz, {{0.27001f, 1.0f}}); // Outer 2p
+    } else {
+        addSTO3G(atomicNumber, pos, atomIdx); // Fallback to STO-3G for unsupported atoms
     }
 }
 
@@ -181,8 +235,12 @@ std::vector<GPUBasisFunction> Molecule::getGPUBasisData() const {
     for (const auto& bf : basisSet) {
         GPUBasisFunction gbf;
         gbf.center = simd_make_float4(bf.center.x, bf.center.y, bf.center.z, (float)bf.type);
-        gbf.alphas = simd_make_float4(bf.primitives[0].alpha, bf.primitives[1].alpha, bf.primitives[2].alpha, 0.0f);
-        gbf.coeffs = simd_make_float4(bf.primitives[0].d, bf.primitives[1].d, bf.primitives[2].d, 0.0f);
+        gbf.alphas = simd_make_float4(bf.primitives.size() > 0 ? bf.primitives[0].alpha : 0, 
+                                      bf.primitives.size() > 1 ? bf.primitives[1].alpha : 0, 
+                                      bf.primitives.size() > 2 ? bf.primitives[2].alpha : 0, 0.0f);
+        gbf.coeffs = simd_make_float4(bf.primitives.size() > 0 ? bf.primitives[0].d : 0, 
+                                      bf.primitives.size() > 1 ? bf.primitives[1].d : 0, 
+                                      bf.primitives.size() > 2 ? bf.primitives[2].d : 0, 0.0f);
         data.push_back(gbf);
     }
     return data;

@@ -13,7 +13,6 @@ namespace Integrals {
 float boys(int m, float t) {
     if (t < 1e-7f) return 1.0f / (2.0f * (float)m + 1.0f);
     
-    // Upward recursion for the Boys function Fm(t)
     float f0 = 0.5f * std::sqrt(M_PI / t) * std::erf(std::sqrt(t));
     if (m == 0) return f0;
 
@@ -32,7 +31,6 @@ LVector getL(ShellType type) {
         case ShellType::Py:  return {0, 1, 0, 1};
         case ShellType::Pz:  return {0, 0, 1, 1};
         
-        // Pure Cartesian D-Orbitals
         case ShellType::Dxx: return {2, 0, 0, 2};
         case ShellType::Dyy: return {0, 2, 0, 2};
         case ShellType::Dzz: return {0, 0, 2, 2};
@@ -46,7 +44,6 @@ LVector getL(ShellType type) {
 
 // --- 3. ANALYTICAL INTEGRAL RECURSIONS (McMurchie-Davidson) ---
 
-// 1D Overlap Helper
 float overlap1D(int l1, int l2, float PA, float PB, float pInv) {
     if (l1 < 0 || l2 < 0) return 0.0f;
     if (l1 == 0 && l2 == 0) return 1.0f;
@@ -61,10 +58,9 @@ float overlap1D(int l1, int l2, float PA, float PB, float pInv) {
     }
 }
 
-// 1D Hermite Expansion Coefficients E_{t}^{i,j}
 float MD_E(int i, int j, int t, float PA, float PB, float p) {
     if (t < 0 || t > i + j) return 0.0f;
-    if (i == 0 && j == 0 && t == 0) return 1.0f; // K_AB exponential decay is factored out
+    if (i == 0 && j == 0 && t == 0) return 1.0f; 
     
     if (i > 0) {
         return PA * MD_E(i - 1, j, t, PA, PB, p) + 
@@ -77,7 +73,6 @@ float MD_E(int i, int j, int t, float PA, float PB, float p) {
            (t + 1.0f) / (2.0f * p) * MD_E(i, j - 1, t + 1, PA, PB, p);
 }
 
-// Hermite Coulomb Integral R_{t,u,v}^n
 float hermite_R(int t, int u, int v, int n, float p, float PCx, float PCy, float PCz, float RPC2) {
     if (t > 0) {
         return PCx * hermite_R(t - 1, u, v, n + 1, p, PCx, PCy, PCz, RPC2) + 
@@ -92,7 +87,6 @@ float hermite_R(int t, int u, int v, int n, float p, float PCx, float PCy, float
                (v > 1 ? (v - 1) * hermite_R(t, u, v - 2, n + 1, p, PCx, PCy, PCz, RPC2) : 0.0f);
     }
     
-    // Base Case
     return std::pow(-2.0f * p, n) * boys(n, p * RPC2);
 }
 
@@ -110,7 +104,6 @@ float overlapPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, i
     simd_float3 PA = P - a.center;
     simd_float3 PB = P - b.center;
 
-    // Gaussian Product Theorem Decay Factor (K_AB) combined with S_0 prefactor
     float S0 = std::pow(M_PI / p, 1.5f) * std::exp(-mu * distSq);
     
     LVector la = getL(a.type);
@@ -210,7 +203,7 @@ float eriPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, int p
     float K_CD = std::exp(-mu_q * simd_dot(diffCD, diffCD));
     
     simd_float3 P = (a1 * a.center + a2 * b.center) / p;
-    simd_float3 Q = (a3 * c.center + a4 * d.center) / q;
+    simd_float3 Q = (q > 0.0f) ? (a3 * c.center + a4 * d.center) / q : c.center;
     simd_float3 PQ = P - Q;
     float distSqPQ = simd_dot(PQ, PQ);
     
@@ -246,15 +239,15 @@ float eriPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, int p
     return K_AB * K_CD * (2.0f * std::pow(M_PI, 2.5f) / (p * q * std::sqrt(p + q))) * val;
 }
 
-// --- 5. MATRIX ASSEMBLY ---
+// --- 5. MATRIX ASSEMBLY & DENSITY FITTING ---
 
 float computeERI(const BasisFunction& a, const BasisFunction& b, 
                 const BasisFunction& c, const BasisFunction& d) {
     float total = 0.0f;
-    for (int i=0; i<3; ++i) {
-        for (int j=0; j<3; ++j) {
-            for (int k=0; k<3; ++k) {
-                for (int l=0; l<3; ++l) {
+    for (size_t i=0; i<a.primitives.size(); ++i) {
+        for (size_t j=0; j<b.primitives.size(); ++j) {
+            for (size_t k=0; k<c.primitives.size(); ++k) {
+                for (size_t l=0; l<d.primitives.size(); ++l) {
                     float weight = a.primitives[i].d * b.primitives[j].d * 
                                    c.primitives[k].d * d.primitives[l].d;
                     total += weight * eriPrimitive(a, i, b, j, c, k, d, l);
@@ -263,6 +256,56 @@ float computeERI(const BasisFunction& a, const BasisFunction& b,
         }
     }
     return total;
+}
+
+float computeERI3(const BasisFunction& a, const BasisFunction& b, const AuxiliaryBasisFunction& P) {
+    BasisFunction bfP; 
+    bfP.center = P.center; bfP.type = P.type; bfP.primitives = P.primitives; bfP.atomIndex = P.atomIndex;
+    
+    // The Dummy S-Orbital Trick collapses the 4-center math perfectly into a 3-center integral
+    BasisFunction dummy; 
+    dummy.center = P.center; dummy.type = ShellType::S; dummy.primitives = {{0.0f, 1.0f}}; dummy.atomIndex = -1;
+    
+    float total = 0.0f;
+    for (size_t i=0; i<a.primitives.size(); ++i) {
+        for (size_t j=0; j<b.primitives.size(); ++j) {
+            for (size_t k=0; k<P.primitives.size(); ++k) {
+                float weight = a.primitives[i].d * b.primitives[j].d * P.primitives[k].d * 1.0f;
+                total += weight * eriPrimitive(a, i, b, j, bfP, k, dummy, 0);
+            }
+        }
+    }
+    return total;
+}
+
+float computeERI2(const AuxiliaryBasisFunction& P, const AuxiliaryBasisFunction& Q) {
+    BasisFunction bfP; bfP.center = P.center; bfP.type = P.type; bfP.primitives = P.primitives; bfP.atomIndex = P.atomIndex;
+    BasisFunction bfQ; bfQ.center = Q.center; bfQ.type = Q.type; bfQ.primitives = Q.primitives; bfQ.atomIndex = Q.atomIndex;
+    
+    BasisFunction dummyP; dummyP.center = P.center; dummyP.type = ShellType::S; dummyP.primitives = {{0.0f, 1.0f}};
+    BasisFunction dummyQ; dummyQ.center = Q.center; dummyQ.type = ShellType::S; dummyQ.primitives = {{0.0f, 1.0f}};
+    
+    float total = 0.0f;
+    for (size_t i=0; i<P.primitives.size(); ++i) {
+        for (size_t j=0; j<Q.primitives.size(); ++j) {
+            float weight = P.primitives[i].d * 1.0f * Q.primitives[j].d * 1.0f;
+            total += weight * eriPrimitive(bfP, i, dummyP, 0, bfQ, j, dummyQ, 0);
+        }
+    }
+    return total;
+}
+
+void computeSchwarzBounds(Molecule& mol) {
+    int N = (int)mol.basisSet.size();
+    mol.schwarzBounds = Eigen::MatrixXf::Zero(N, N);
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            float val = std::sqrt(std::abs(computeERI(mol.basisSet[i], mol.basisSet[j], 
+                                                      mol.basisSet[i], mol.basisSet[j])));
+            mol.schwarzBounds(i, j) = val;
+            mol.schwarzBounds(j, i) = val;
+        }
+    }
 }
 
 void computeOneElectronMatrices(Molecule& mol, Eigen::MatrixXf& T, Eigen::MatrixXf& V) {
@@ -274,8 +317,8 @@ void computeOneElectronMatrices(Molecule& mol, Eigen::MatrixXf& T, Eigen::Matrix
     for (int i = 0; i < N; ++i) {
         for (int j = 0; j <= i; ++j) {
             float s_ij = 0.0f, v_ij = 0.0f, t_ij = 0.0f;
-            for (int pA = 0; pA < 3; ++pA) {
-                for (int pB = 0; pB < 3; ++pB) {
+            for (size_t pA = 0; pA < mol.basisSet[i].primitives.size(); ++pA) {
+                for (size_t pB = 0; pB < mol.basisSet[j].primitives.size(); ++pB) {
                     float d12 = mol.basisSet[i].primitives[pA].d * mol.basisSet[j].primitives[pB].d;
                     s_ij += d12 * overlapPrimitive(mol.basisSet[i], pA, mol.basisSet[j], pB);
                     t_ij += d12 * kineticPrimitive(mol.basisSet[i], pA, mol.basisSet[j], pB);
@@ -290,6 +333,21 @@ void computeOneElectronMatrices(Molecule& mol, Eigen::MatrixXf& T, Eigen::Matrix
             T(i, j) = T(j, i) = t_ij;
         }
     }
+}
+
+// --- 6. DFT EXCHANGE-CORRELATION FUNCTIONALS ---
+
+float evaluateSlaterExchange(float density) {
+    if (density < 1e-8f) return 0.0f;
+    // Dirac-Slater Exchange Potential (LDA): V_x = -(3/pi * rho)^(1/3)
+    return -std::pow(3.0f * density / (float)M_PI, 1.0f / 3.0f);
+}
+
+float evaluateVWNCorrelation(float density) {
+    if (density < 1e-8f) return 0.0f;
+    // Wigner Correlation Potential (Robust interpolation formula valid for LDA)
+    float rs = std::pow(0.75f / ((float)M_PI * density), 1.0f / 3.0f);
+    return -0.44f / (rs + 7.8f); 
 }
 
 } // namespace Integrals

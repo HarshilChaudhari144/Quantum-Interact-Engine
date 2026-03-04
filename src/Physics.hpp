@@ -24,11 +24,29 @@ enum class ShellType {
     Dxy = 7, Dxz = 8, Dyz = 9 
 };
 
+// --- NEW ENUMS: Engine Configuration ---
+enum class BasisType { STO_3G, SIX_31G };
+enum class TheoryType { HF, DFT };
+
 struct BasisFunction {
     simd_float3 center;
     ShellType type;
     std::vector<GaussianPrimitive> primitives;
     int atomIndex; 
+};
+
+// --- NEW STRUCT: For Density Fitting (RI) Auxiliary Basis ---
+struct AuxiliaryBasisFunction {
+    simd_float3 center;
+    ShellType type;
+    std::vector<GaussianPrimitive> primitives;
+    int atomIndex;
+};
+
+// --- NEW STRUCT: For Numerical DFT Integration Grid ---
+struct GridPoint {
+    simd_float3 position;
+    float weight;
 };
 
 // Data structure for the Metal Compute Shader (Aligned to 16 bytes)
@@ -48,6 +66,12 @@ class Molecule {
 public:
     std::vector<Atom> atoms;
     std::vector<BasisFunction> basisSet;
+
+    // --- NEW: Advanced Architecture Data ---
+    BasisType currentBasis = BasisType::STO_3G;
+    std::vector<AuxiliaryBasisFunction> auxiliaryBasisSet;
+    std::vector<GridPoint> integrationGrid;
+    Eigen::MatrixXf schwarzBounds; // Precomputed J_max for integral screening
 
     // --- Quantum Matrices (UHF Dual-Spin System) ---
     Eigen::MatrixXf overlapMatrix;          // S (Shared by both spins)
@@ -81,6 +105,10 @@ public:
     void updateAtomPosition(int index, simd_float3 newPos);
     void buildBasisSet(); 
     
+    // --- NEW: Generator Declarations ---
+    void buildAuxiliaryBasis();
+    void buildIntegrationGrid();
+
     void calculateNuclearRepulsion();
     
     std::vector<GPUBasisFunction> getGPUBasisData() const;
@@ -91,6 +119,7 @@ public:
 
 private:
     void addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx);
+    void add631G(int atomicNumber, simd_float3 pos, int atomIdx); // NEW: Split-valence generator
 };
 
 #endif

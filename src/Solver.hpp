@@ -5,11 +5,19 @@
 #include <Eigen/Eigenvalues>
 
 namespace Solver {
+    
+    // --- NEW: Engine Configuration Flags ---
+    struct Config {
+        TheoryType theory = TheoryType::HF;
+        bool useSchwarz = true;
+        bool useRI = true;
+    };
+
     // Phase 1: Fast/Stable approximation (Updated for UHF initialization)
     void solveEHT(Molecule& mol);
 
-    // Phase 3: High-Accuracy Iterative Solver (Upgraded to UHF)
-    void solveUHF(Molecule& mol, int maxIterations = 40, float tolerance = 1e-6f);
+    // Phase 3: High-Accuracy Iterative Solver (Upgraded to accept Engine Config)
+    void solveUHF(Molecule& mol, const Config& config = Config(), int maxIterations = 40, float tolerance = 1e-6f);
 
     // Helper for Matrix Orthogonalization (S^-1/2)
     Eigen::MatrixXf computeOrthogonalizer(const Eigen::MatrixXf& S);

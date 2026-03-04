@@ -17,14 +17,19 @@ int selectedAtomIdx = 0;
 int selectedMOIdx = 0;
 int selectedAOIdx = 0;     
 int currentViewMode = 1;   // 0: MO, 1: Density, 2: AO
-int currentTheory = 0;     // 0: EHT (Fast), 1: RHF/UHF (Accurate)
+
+// --- NEW UI State Variables ---
+int currentTheory = 0;         // 0: EHT, 1: SCF (Accurate) defaults to accurate
+int scfMethod = 0;             // 0: HF, 1: DFT
+int currentBasisIdx = 1;       // 0: STO-3G, 1: 6-31G
+Solver::Config solverConfig;   // Config block for advanced optimization routing
 GlobalUniforms uniforms;
 
-// Increased camera distance because coordinates are now in Bohrs (~1.89x wider)
-float cameraDistance = 12.0f;
+// Increased camera distance because diffuse 6-31G coordinates map wider in Bohrs
+float cameraDistance = 18.0f;
 float cameraYaw = 0.0f;    
 float cameraPitch = 0.0f;  
-bool autoSolve = true;
+bool autoSolve = false;
 
 // --- Math Helpers ---
 #ifndef M_PI
@@ -72,7 +77,7 @@ void solve_current_theory() {
     if (currentTheory == 0) {
         Solver::solveEHT(mol);
     } else {
-        Solver::solveUHF(mol);
+        Solver::solveUHF(mol, solverConfig); // Pass the UI-configured options
     }
 }
 
@@ -82,10 +87,6 @@ void handle_input(GLFWwindow* window, bool& geometryChanged) {
     
     auto check_key = [&](int key, float dx, float dy, float dz) {
         if (glfwGetKey(window, key) == GLFW_PRESS) {
-            // Read current un-converted position (requires keeping track or working in local scale)
-            // Note: mol.atoms[].position is currently strictly in BOHRS from Physics.cpp
-            // We apply a delta in Angstroms, the updateAtomPosition will scale it up.
-            // To prevent double scaling, we convert the current Bohr pos back to Angstroms first:
             simd_float3 currentAngstroms = mol.atoms[selectedAtomIdx].position * BOHR_TO_ANGSTROM;
             mol.updateAtomPosition(selectedAtomIdx, currentAngstroms + simd_make_float3(dx, dy, dz));
             geometryChanged = true;
@@ -104,7 +105,8 @@ int main() {
     if (!glfwInit()) return -1;
 
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    GLFWwindow* window = glfwCreateWindow(1280, 720, "QuantumInteract Engine v2.0", nullptr, nullptr);
+    // Title updated to reflect the new engine capabilities
+    GLFWwindow* window = glfwCreateWindow(1280, 720, "QuantumInteract Engine v3.0 (DFT/RI)", nullptr, nullptr);
     if (!window) return -1;
 
     IMGUI_CHECKVERSION();
@@ -119,11 +121,14 @@ int main() {
     ImGui_ImplGlfw_InitForOther(window, true);
     MetalRenderer renderer(window);
 
-    mol.addAtom("C", simd_make_float3( 0.000f,  0.000f,  0.000f));
-    mol.addAtom("H", simd_make_float3( 0.629f,  0.629f,  0.629f));
-    mol.addAtom("H", simd_make_float3( 0.629f, -0.629f, -0.629f));
-    mol.addAtom("H", simd_make_float3(-0.629f,  0.629f, -0.629f));
-    mol.addAtom("H", simd_make_float3(-0.629f, -0.629f,  0.629f));
+    // Initial Test Molecule (Methane)
+    // mol.addAtom("C", simd_make_float3( 0.000f,  0.000f,  0.000f));
+    // mol.addAtom("H", simd_make_float3( 0.629f,  0.629f,  0.629f));
+    // mol.addAtom("H", simd_make_float3( 0.629f, -0.629f, -0.629f));
+    // mol.addAtom("H", simd_make_float3(-0.629f,  0.629f, -0.629f));
+    // mol.addAtom("H", simd_make_float3(-0.629f, -0.629f,  0.629f));
+
+    
 
     solve_current_theory();
 
@@ -142,25 +147,44 @@ int main() {
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
-        ImGui::SetNextWindowSize(ImVec2(400, 650), ImGuiCond_FirstUseEver);
+        // Expanded UI window height to accommodate new controls
+        ImGui::SetNextWindowSize(ImVec2(400, 700), ImGuiCond_FirstUseEver);
         ImGui::Begin("Quantum Chemistry Control");
 
+        // --- NEW: Advanced UI Controls ---
         if (ImGui::CollapsingHeader("Solver Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
-            const char* theories[] = { "Extended Hückel (Fast)", "Unrestricted HF (Accurate)" };
-            if (ImGui::Combo("Theory Mode", &currentTheory, theories, 2)) {
+            const char* theories[] = { "Extended Hückel (Fast)", "Self-Consistent Field (Accurate)" };
+            if (ImGui::Combo("Global Solver", &currentTheory, theories, 2)) {
                 solve_current_theory();
             }
             
             if (currentTheory == 1) {
+                const char* scfMethods[] = { "Hartree-Fock (Exact Exchange)", "DFT (LDA Exchange-Correlation)" };
+                if (ImGui::Combo("Theory Level", &scfMethod, scfMethods, 2)) {
+                    solverConfig.theory = (scfMethod == 0) ? TheoryType::HF : TheoryType::DFT;
+                    solve_current_theory();
+                }
+
+                const char* basisSets[] = { "STO-3G (Minimal)", "6-31G (Split-Valence)" };
+                if (ImGui::Combo("Basis Set", &currentBasisIdx, basisSets, 2)) {
+                    mol.currentBasis = (currentBasisIdx == 0) ? BasisType::STO_3G : BasisType::SIX_31G;
+                    mol.buildBasisSet(); 
+                    solve_current_theory();
+                }
+
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Math Optimizations:");
+                if (ImGui::Checkbox("Schwarz Screening (O(N^2.5))", &solverConfig.useSchwarz)) solve_current_theory();
+                if (ImGui::Checkbox("Density Fitting / RI-J (O(N^3))", &solverConfig.useRI)) solve_current_theory();
+
+                ImGui::Separator();
                 if (mol.isConverged) 
-                    ImGui::TextColored(ImVec4(0, 1, 0, 1), "STATUS: UHF Converged");
+                    ImGui::TextColored(ImVec4(0, 1, 0, 1), "STATUS: Converged");
                 else 
                     ImGui::TextColored(ImVec4(1, 0, 0, 1), "STATUS: Unconverged");
                 
                 ImGui::Text("Last Delta E: %.8f a.u.", mol.lastDeltaE);
-                ImGui::Separator();
                 
-                // Display Energies in physical standard units
                 ImGui::Text("Total Energy:      %.6f Hartrees", mol.totalEnergy);
                 ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "  (%.2f eV)", mol.totalEnergy * 27.2114f);
                 ImGui::Text("Electronic Energy: %.6f Hartrees", mol.electronicEnergy);
@@ -183,7 +207,6 @@ int main() {
                     
                     bool isSelected = (i == selectedMOIdx);
                     
-                    // The multi-plicity auto-correction guarantees odd electrons label correctly here
                     ImVec4 color = (i < mol.numAlpha) ? ImVec4(0.4f, 1.0f, 0.4f, 1.0f) : ImVec4(0.7f, 0.7f, 1.0f, 1.0f);
                     
                     if (isSelected) ImGui::Selectable("##hidden", true);
@@ -205,7 +228,7 @@ int main() {
                     ShellType st = mol.basisSet[selectedAOIdx].type;
                     if (st == ShellType::S) typeStr = "S (Spherical)";
                     else if (st <= ShellType::Pz) typeStr = "P (Lobed)";
-                    else typeStr = "D (Pure Cartesian)"; // Updated Label
+                    else typeStr = "D (Pure Cartesian)"; 
                     
                     ImGui::Text("Orbital Type: %s", typeStr);
                 }
@@ -230,7 +253,6 @@ int main() {
         }
 
         if (ImGui::CollapsingHeader("Scene Management")) {
-            // Note: Inputs to addAtom are in Angstroms, Physics.cpp auto-converts to Bohrs internally!
             if (ImGui::Button("Add H")) mol.addAtom("H", {1,0,0});
             ImGui::SameLine();
             if (ImGui::Button("Add C")) mol.addAtom("C", {1,0,0});

@@ -87,8 +87,9 @@ kernel void voxelize_comp(uint3 tid [[thread_position_in_grid]],
         }
     } 
     else if (uni.viewMode == 1) { // Total Density Mode (P_alpha + P_beta sum)
-        float phis[64];
-        int limit = min(N, 64);
+        // INCREASED limit from 64 to 256 to support 6-31G basis sets without UB/crash
+        float phis[256];
+        int limit = min(N, 256);
         for(int mu=0; mu<limit; mu++) phis[mu] = evaluate_phi(p, bfs[mu]);
         
         for (int mu = 0; mu < limit; mu++) {
