@@ -13,6 +13,7 @@ namespace Integrals {
 float boys(int m, float t) {
     if (t < 1e-7f) return 1.0f / (2.0f * (float)m + 1.0f);
     
+    // Upward recursion for the Boys function Fm(t)
     float f0 = 0.5f * std::sqrt(M_PI / t) * std::erf(std::sqrt(t));
     if (m == 0) return f0;
 
@@ -25,24 +26,27 @@ float boys(int m, float t) {
 
 // --- 2. ANGULAR MOMENTUM HELPERS ---
 
-struct LVector { int x, y, z; int l_total; };
-
 LVector getL(ShellType type) {
     switch (type) {
-        case ShellType::Px:    return {1, 0, 0, 1};
-        case ShellType::Py:    return {0, 1, 0, 1};
-        case ShellType::Pz:    return {0, 0, 1, 1};
-        case ShellType::Dxy:   return {1, 1, 0, 2};
-        case ShellType::Dyz:   return {0, 1, 1, 2};
-        case ShellType::Dzx:   return {1, 0, 1, 2};
-        case ShellType::Dx2y2: return {2, 0, 0, 2}; 
-        case ShellType::Dz2:   return {0, 0, 2, 2};   
-        default:               return {0, 0, 0, 0};
+        case ShellType::Px:  return {1, 0, 0, 1};
+        case ShellType::Py:  return {0, 1, 0, 1};
+        case ShellType::Pz:  return {0, 0, 1, 1};
+        
+        // Pure Cartesian D-Orbitals
+        case ShellType::Dxx: return {2, 0, 0, 2};
+        case ShellType::Dyy: return {0, 2, 0, 2};
+        case ShellType::Dzz: return {0, 0, 2, 2};
+        case ShellType::Dxy: return {1, 1, 0, 2};
+        case ShellType::Dxz: return {1, 0, 1, 2};
+        case ShellType::Dyz: return {0, 1, 1, 2};
+        
+        default:             return {0, 0, 0, 0};
     }
 }
 
-// --- 3. ANALYTIC INTEGRALS ---
+// --- 3. ANALYTICAL INTEGRAL RECURSIONS (McMurchie-Davidson) ---
 
+// 1D Overlap Helper
 float overlap1D(int l1, int l2, float PA, float PB, float pInv) {
     if (l1 < 0 || l2 < 0) return 0.0f;
     if (l1 == 0 && l2 == 0) return 1.0f;
@@ -57,6 +61,43 @@ float overlap1D(int l1, int l2, float PA, float PB, float pInv) {
     }
 }
 
+// 1D Hermite Expansion Coefficients E_{t}^{i,j}
+float MD_E(int i, int j, int t, float PA, float PB, float p) {
+    if (t < 0 || t > i + j) return 0.0f;
+    if (i == 0 && j == 0 && t == 0) return 1.0f; // K_AB exponential decay is factored out
+    
+    if (i > 0) {
+        return PA * MD_E(i - 1, j, t, PA, PB, p) + 
+               MD_E(i - 1, j, t - 1, PA, PB, p) + 
+               (t + 1.0f) / (2.0f * p) * MD_E(i - 1, j, t + 1, PA, PB, p);
+    }
+    
+    return PB * MD_E(i, j - 1, t, PA, PB, p) + 
+           MD_E(i, j - 1, t - 1, PA, PB, p) + 
+           (t + 1.0f) / (2.0f * p) * MD_E(i, j - 1, t + 1, PA, PB, p);
+}
+
+// Hermite Coulomb Integral R_{t,u,v}^n
+float hermite_R(int t, int u, int v, int n, float p, float PCx, float PCy, float PCz, float RPC2) {
+    if (t > 0) {
+        return PCx * hermite_R(t - 1, u, v, n + 1, p, PCx, PCy, PCz, RPC2) + 
+               (t > 1 ? (t - 1) * hermite_R(t - 2, u, v, n + 1, p, PCx, PCy, PCz, RPC2) : 0.0f);
+    }
+    if (u > 0) {
+        return PCy * hermite_R(t, u - 1, v, n + 1, p, PCx, PCy, PCz, RPC2) + 
+               (u > 1 ? (u - 1) * hermite_R(t, u - 2, v, n + 1, p, PCx, PCy, PCz, RPC2) : 0.0f);
+    }
+    if (v > 0) {
+        return PCz * hermite_R(t, u, v - 1, n + 1, p, PCx, PCy, PCz, RPC2) + 
+               (v > 1 ? (v - 1) * hermite_R(t, u, v - 2, n + 1, p, PCx, PCy, PCz, RPC2) : 0.0f);
+    }
+    
+    // Base Case
+    return std::pow(-2.0f * p, n) * boys(n, p * RPC2);
+}
+
+// --- 4. PRIMITIVE INTEGRALS ---
+
 float overlapPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, int pB) {
     float a1 = a.primitives[pA].alpha;
     float a2 = b.primitives[pB].alpha;
@@ -69,6 +110,7 @@ float overlapPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, i
     simd_float3 PA = P - a.center;
     simd_float3 PB = P - b.center;
 
+    // Gaussian Product Theorem Decay Factor (K_AB) combined with S_0 prefactor
     float S0 = std::pow(M_PI / p, 1.5f) * std::exp(-mu * distSq);
     
     LVector la = getL(a.type);
@@ -79,7 +121,6 @@ float overlapPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, i
     val *= overlap1D(la.y, lb.y, PA.y, PB.y, 1.0f/p);
     val *= overlap1D(la.z, lb.z, PA.z, PB.z, 1.0f/p);
 
-    // Normalization is now pre-applied in Physics.cpp
     return val;
 }
 
@@ -100,7 +141,6 @@ float kineticPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, i
     LVector la = getL(a.type);
     LVector lb = getL(b.type);
 
-    // Kinetic 1D components: T = Tx*Sy*Sz + Sx*Ty*Sz + Sx*Sx*Tz
     auto getT1D = [&](int i, int j, float P_A, float P_B) {
         float term1 = a2 * (2 * j + 1) * overlap1D(i, j, P_A, P_B, pInv);
         float term2 = -2.0f * std::pow(a2, 2.0f) * overlap1D(i, j + 2, P_A, P_B, pInv);
@@ -123,58 +163,107 @@ float nuclearPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, i
     float a1 = a.primitives[pA].alpha;
     float a2 = b.primitives[pB].alpha;
     float p = a1 + a2;
+    float mu = (a1 * a2) / p;
+    simd_float3 diff = a.center - b.center;
+    float K_AB = std::exp(-mu * simd_dot(diff, diff));
+    
     simd_float3 P = (a1 * a.center + a2 * b.center) / p;
-    simd_float3 diffPC = P - C;
-    float distSqPC = simd_dot(diffPC, diffPC);
+    simd_float3 PC = P - C;
+    float distSqPC = simd_dot(PC, PC);
     
     LVector la = getL(a.type);
     LVector lb = getL(b.type);
-    int L_total = la.l_total + lb.l_total;
     
-    // V_ab = (2*pi/p) * F_m(p*RPC^2) * S_ab_primitive
-    float val = (2.0f * M_PI / p) * boys(L_total, p * distSqPC) * overlapPrimitive(a, pA, b, pB);
-    return val;
+    float val = 0.0f;
+    for (int t = 0; t <= la.x + lb.x; ++t) {
+        for (int u = 0; u <= la.y + lb.y; ++u) {
+            for (int v = 0; v <= la.z + lb.z; ++v) {
+                float Ex = MD_E(la.x, lb.x, t, P.x - a.center.x, P.x - b.center.x, p);
+                float Ey = MD_E(la.y, lb.y, u, P.y - a.center.y, P.y - b.center.y, p);
+                float Ez = MD_E(la.z, lb.z, v, P.z - a.center.z, P.z - b.center.z, p);
+                
+                float R_val = hermite_R(t, u, v, 0, p, PC.x, PC.y, PC.z, distSqPC);
+                val += Ex * Ey * Ez * R_val;
+            }
+        }
+    }
+    
+    return K_AB * (2.0f * M_PI / p) * val;
 }
 
-// --- 4. ELECTRON REPULSION INTEGRALS (ERI) ---
+float eriPrimitive(const BasisFunction& a, int pA, const BasisFunction& b, int pB,
+                   const BasisFunction& c, int pC, const BasisFunction& d, int pD) {
+    float a1 = a.primitives[pA].alpha; float a2 = b.primitives[pB].alpha;
+    float a3 = c.primitives[pC].alpha; float a4 = d.primitives[pD].alpha;
+    
+    float p = a1 + a2;
+    float q = a3 + a4;
+    float alpha = (p * q) / (p + q);
+    
+    float mu_p = (a1 * a2) / p;
+    float mu_q = (a3 * a4) / q;
+    
+    simd_float3 diffAB = a.center - b.center;
+    simd_float3 diffCD = c.center - d.center;
+    
+    float K_AB = std::exp(-mu_p * simd_dot(diffAB, diffAB));
+    float K_CD = std::exp(-mu_q * simd_dot(diffCD, diffCD));
+    
+    simd_float3 P = (a1 * a.center + a2 * b.center) / p;
+    simd_float3 Q = (a3 * c.center + a4 * d.center) / q;
+    simd_float3 PQ = P - Q;
+    float distSqPQ = simd_dot(PQ, PQ);
+    
+    LVector la = getL(a.type); LVector lb = getL(b.type);
+    LVector lc = getL(c.type); LVector ld = getL(d.type);
+    
+    float val = 0.0f;
+    for (int t = 0; t <= la.x + lb.x; ++t) {
+        for (int u = 0; u <= la.y + lb.y; ++u) {
+            for (int v = 0; v <= la.z + lb.z; ++v) {
+                float E_AB = MD_E(la.x, lb.x, t, P.x - a.center.x, P.x - b.center.x, p) *
+                             MD_E(la.y, lb.y, u, P.y - a.center.y, P.y - b.center.y, p) *
+                             MD_E(la.z, lb.z, v, P.z - a.center.z, P.z - b.center.z, p);
+                             
+                for (int tau = 0; tau <= lc.x + ld.x; ++tau) {
+                    for (int nu = 0; nu <= lc.y + ld.y; ++nu) {
+                        for (int phi = 0; phi <= lc.z + ld.z; ++phi) {
+                            float E_CD = MD_E(lc.x, ld.x, tau, Q.x - c.center.x, Q.x - d.center.x, q) *
+                                         MD_E(lc.y, ld.y, nu,  Q.y - c.center.y, Q.y - d.center.y, q) *
+                                         MD_E(lc.z, ld.z, phi, Q.z - c.center.z, Q.z - d.center.z, q);
+                                         
+                            float sign = ((tau + nu + phi) % 2 == 1) ? -1.0f : 1.0f;
+                            float R_val = hermite_R(t + tau, u + nu, v + phi, 0, alpha, PQ.x, PQ.y, PQ.z, distSqPQ);
+                            
+                            val += E_AB * E_CD * sign * R_val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    return K_AB * K_CD * (2.0f * std::pow(M_PI, 2.5f) / (p * q * std::sqrt(p + q))) * val;
+}
+
+// --- 5. MATRIX ASSEMBLY ---
 
 float computeERI(const BasisFunction& a, const BasisFunction& b, 
                 const BasisFunction& c, const BasisFunction& d) {
     float total = 0.0f;
     for (int i=0; i<3; ++i) {
-        float a1 = a.primitives[i].alpha;
         for (int j=0; j<3; ++j) {
-            float a2 = b.primitives[j].alpha;
-            float p = a1 + a2;
-            simd_float3 P = (a1 * a.center + a2 * b.center) / p;
-            
             for (int k=0; k<3; ++k) {
-                float a3 = c.primitives[k].alpha;
                 for (int l=0; l<3; ++l) {
-                    float a4 = d.primitives[l].alpha;
-                    float q = a3 + a4;
-                    simd_float3 Q = (a3 * c.center + a4 * d.center) / q;
-                    
-                    float alpha_pq = (p * q) / (p + q);
-                    float distSqPQ = simd_dot(P - Q, P - Q);
-                    
-                    int L_all = getL(a.type).l_total + getL(b.type).l_total + 
-                                getL(c.type).l_total + getL(d.type).l_total;
-                    
-                    // Analytic ERI for primitives: (2*pi^2.5) / (p*q*sqrt(p+q)) * F_m(...)
-                    float val = (2.0f * std::pow(M_PI, 2.5f) / (p * q * std::sqrt(p + q))) * boys(L_all, alpha_pq * distSqPQ);
-                    
-                    // Weights already contain normalization from Physics.cpp
-                    float weight = a.primitives[i].d * b.primitives[j].d * c.primitives[k].d * d.primitives[l].d;
-                    total += weight * val;
+                    float weight = a.primitives[i].d * b.primitives[j].d * 
+                                   c.primitives[k].d * d.primitives[l].d;
+                    total += weight * eriPrimitive(a, i, b, j, c, k, d, l);
                 }
             }
         }
     }
     return total;
 }
-
-// --- 5. MATRIX ASSEMBLY ---
 
 void computeOneElectronMatrices(Molecule& mol, Eigen::MatrixXf& T, Eigen::MatrixXf& V) {
     int N = (int)mol.basisSet.size();

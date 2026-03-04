@@ -33,31 +33,33 @@ struct GlobalUniforms {
 
 float get_norm(float alpha, int type) {
     float s_norm = pow(2.0 * alpha / 3.14159265, 0.75);
-    if (type == 0) return s_norm; 
-    if (type <= 3) return s_norm * sqrt(4.0 * alpha); 
-    if (type <= 6) return s_norm * (4.0 * alpha);
-    return s_norm * (4.0 * alpha) / sqrt(3.0);
+    if (type == 0) return s_norm; // S
+    if (type <= 3) return s_norm * sqrt(4.0 * alpha); // Px, Py, Pz
+    if (type <= 6) return s_norm * (4.0 * alpha) / sqrt(3.0); // Dxx, Dyy, Dzz (Cartesian pure quadratic)
+    return s_norm * (4.0 * alpha); // Dxy, Dxz, Dyz (Cartesian cross)
 }
 
 float evaluate_phi(float3 p, GPUBasisFunction bf) {
     float3 r_vec = p - bf.center.xyz;
     float r2 = dot(r_vec, r_vec);
-    int type = int(bf.center.w);
+    int type = int(bf.center.w + 0.5); // +0.5 ensures safe float-to-int rounding
     
     float phi = 0.0;
     for(int i = 0; i < 3; i++) {
         phi += bf.coeffs[i] * get_norm(bf.alphas[i], type) * exp(-bf.alphas[i] * r2);
     }
     
-    if (type == 0); 
+    // Apply exact Cartesian spatial polynomials
+    if (type == 0); // S-orbital: scalar 1.0
     else if (type == 1) phi *= r_vec.x;
     else if (type == 2) phi *= r_vec.y;
     else if (type == 3) phi *= r_vec.z;
-    else if (type == 4) phi *= (r_vec.x * r_vec.y);
-    else if (type == 5) phi *= (r_vec.y * r_vec.z);
-    else if (type == 6) phi *= (r_vec.z * r_vec.x);
-    else if (type == 7) phi *= (r_vec.x * r_vec.x - r_vec.y * r_vec.y);
-    else if (type == 8) phi *= (2.0 * r_vec.z * r_vec.z - r_vec.x * r_vec.x - r_vec.y * r_vec.y);
+    else if (type == 4) phi *= (r_vec.x * r_vec.x);
+    else if (type == 5) phi *= (r_vec.y * r_vec.y);
+    else if (type == 6) phi *= (r_vec.z * r_vec.z);
+    else if (type == 7) phi *= (r_vec.x * r_vec.y);
+    else if (type == 8) phi *= (r_vec.x * r_vec.z);
+    else if (type == 9) phi *= (r_vec.y * r_vec.z);
     
     return phi;
 }
@@ -131,7 +133,7 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
     float3 rayDir = normalize((uni.invView * float4(target_view.xyz, 0.0)).xyz);
     
     const int maxSteps = 128; 
-    const float stepSize = 0.18; // Adjusted for larger grid
+    const float stepSize = 0.18; // Keep consistent step size for performance
     float3 accumColor = float3(0.0);
     float accumAlpha = 0.0;
     

@@ -22,15 +22,16 @@ static float calculatePrimitiveNorm(float alpha, ShellType type) {
         case ShellType::Pz:
             // P-orbitals (l=1): Multiply by sqrt(4*alpha)
             return sNorm * std::sqrt(4.0f * alpha);
-        case ShellType::Dxy:
-        case ShellType::Dyz:
-        case ShellType::Dzx:
-            // D-orbitals (l=2): Multiply by (4*alpha)
-            return sNorm * (4.0f * alpha);
-        case ShellType::Dx2y2:
-        case ShellType::Dz2:
-            // Cartesian D-orbitals with l=2 components require 1/sqrt(3) scaling
+        case ShellType::Dxx:
+        case ShellType::Dyy:
+        case ShellType::Dzz:
+            // Cartesian pure quadratic D-orbitals (xx, yy, zz) require 1/sqrt(3) scaling
             return sNorm * (4.0f * alpha) / std::sqrt(3.0f);
+        case ShellType::Dxy:
+        case ShellType::Dxz:
+        case ShellType::Dyz:
+            // Cartesian cross D-orbitals (xy, xz, yz)
+            return sNorm * (4.0f * alpha);
         default:
             return sNorm;
     }
@@ -43,7 +44,10 @@ void Molecule::addAtom(std::string element, simd_float3 pos) {
     else if (element == "O") z = 8;
     else if (element == "Kr") z = 36;
     
-    atoms.push_back({element, pos, z});
+    // Convert incoming Angstroms directly to Atomic Units (Bohrs)
+    simd_float3 posBohr = pos * ANGSTROM_TO_BOHR;
+    
+    atoms.push_back({element, posBohr, z});
     
     geometryVersion++;
     isConverged = false; 
@@ -55,13 +59,16 @@ void Molecule::addAtom(std::string element, simd_float3 pos) {
 
 void Molecule::updateAtomPosition(int index, simd_float3 newPos) {
     if (index >= 0 && index < (int)atoms.size()) {
-        atoms[index].position = newPos;
+        // Convert incoming Angstroms directly to Atomic Units (Bohrs)
+        simd_float3 posBohr = newPos * ANGSTROM_TO_BOHR;
+        
+        atoms[index].position = posBohr;
         geometryVersion++;
         isConverged = false;
         
         for (auto& bf : basisSet) {
             if (bf.atomIndex == index) {
-                bf.center = newPos;
+                bf.center = posBohr;
             }
         }
         calculateNuclearRepulsion();
@@ -70,6 +77,13 @@ void Molecule::updateAtomPosition(int index, simd_float3 newPos) {
 
 void Molecule::assignElectrons(int charge, int multiplicity) {
     int totalElectrons = getTotalElectrons() - charge;
+    
+    // Auto-correct multiplicity if an impossible physical state is requested
+    // (Multiplicity and Total Electrons must have opposite even/odd parity)
+    if ((totalElectrons % 2) == (multiplicity % 2)) {
+        multiplicity = (totalElectrons % 2 == 0) ? 1 : 2; 
+    }
+    
     numAlpha = (totalElectrons + multiplicity - 1) / 2;
     numBeta = totalElectrons - numAlpha;
 }
@@ -95,13 +109,13 @@ void Molecule::calculateNuclearRepulsion() {
     for (size_t i = 0; i < atoms.size(); ++i) {
         for (size_t j = i + 1; j < atoms.size(); ++j) {
             simd_float3 diff = atoms[i].position - atoms[j].position;
-            float dist = simd_length(diff);
+            float dist = simd_length(diff); // Distance is natively in Bohrs now
             if (dist > 1e-6f) {
                 energy += (float)(atoms[i].atomicNumber * atoms[j].atomicNumber) / dist;
             }
         }
     }
-    nuclearEnergy = energy;
+    nuclearEnergy = energy; // Naturally results in Hartrees
     totalEnergy = nuclearEnergy + electronicEnergy;
 }
 
@@ -113,7 +127,7 @@ void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
         }
 
         BasisFunction bf;
-        bf.center = pos;
+        bf.center = pos; // Pos is already in Bohrs from addAtom
         bf.atomIndex = atomIdx;
         bf.type = type;
         bf.primitives = prims;
@@ -147,8 +161,14 @@ void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
         std::vector<GaussianPrimitive> p3Prims = {{a3sp, 0.20f}, {a3sp*0.25f, 0.65f}, {a3sp*0.08f, 0.45f}};
         add_shell(ShellType::Px, p3Prims); add_shell(ShellType::Py, p3Prims); add_shell(ShellType::Pz, p3Prims);
         
+        // Spawn 6 Pure Cartesian D-Orbitals
         std::vector<GaussianPrimitive> d3Prims = {{a3d, 0.31f}, {a3d*0.25f, 0.58f}, {a3d*0.08f, 0.21f}};
-        for(int i=4; i<=8; i++) add_shell(static_cast<ShellType>(i), d3Prims);
+        add_shell(ShellType::Dxx, d3Prims);
+        add_shell(ShellType::Dyy, d3Prims);
+        add_shell(ShellType::Dzz, d3Prims);
+        add_shell(ShellType::Dxy, d3Prims);
+        add_shell(ShellType::Dxz, d3Prims);
+        add_shell(ShellType::Dyz, d3Prims);
         
         add_shell(ShellType::S, {{a4sp, -0.20f}, {a4sp*0.25f, 0.50f}, {a4sp*0.08f, 0.85f}});
         std::vector<GaussianPrimitive> p4Prims = {{a4sp, 0.25f}, {a4sp*0.25f, 0.70f}, {a4sp*0.08f, 0.55f}};

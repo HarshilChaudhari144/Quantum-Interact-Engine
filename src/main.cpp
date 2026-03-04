@@ -17,10 +17,11 @@ int selectedAtomIdx = 0;
 int selectedMOIdx = 0;
 int selectedAOIdx = 0;     
 int currentViewMode = 1;   // 0: MO, 1: Density, 2: AO
-int currentTheory = 0;     // 0: EHT (Fast), 1: RHF (Accurate)
+int currentTheory = 0;     // 0: EHT (Fast), 1: RHF/UHF (Accurate)
 GlobalUniforms uniforms;
 
-float cameraDistance = 5.0f;
+// Increased camera distance because coordinates are now in Bohrs (~1.89x wider)
+float cameraDistance = 12.0f;
 float cameraYaw = 0.0f;    
 float cameraPitch = 0.0f;  
 bool autoSolve = true;
@@ -71,19 +72,22 @@ void solve_current_theory() {
     if (currentTheory == 0) {
         Solver::solveEHT(mol);
     } else {
-        // Updated to call the UHF solver
         Solver::solveUHF(mol);
     }
 }
 
 void handle_input(GLFWwindow* window, bool& geometryChanged) {
     if (mol.atoms.empty()) return;
-    float speed = 0.05f;
+    float speed = 0.05f; // Moving in steps of 0.05 Angstroms (Converted to Bohrs internally)
     
     auto check_key = [&](int key, float dx, float dy, float dz) {
         if (glfwGetKey(window, key) == GLFW_PRESS) {
-            simd_float3 pos = mol.atoms[selectedAtomIdx].position;
-            mol.updateAtomPosition(selectedAtomIdx, pos + simd_make_float3(dx, dy, dz));
+            // Read current un-converted position (requires keeping track or working in local scale)
+            // Note: mol.atoms[].position is currently strictly in BOHRS from Physics.cpp
+            // We apply a delta in Angstroms, the updateAtomPosition will scale it up.
+            // To prevent double scaling, we convert the current Bohr pos back to Angstroms first:
+            simd_float3 currentAngstroms = mol.atoms[selectedAtomIdx].position * BOHR_TO_ANGSTROM;
+            mol.updateAtomPosition(selectedAtomIdx, currentAngstroms + simd_make_float3(dx, dy, dz));
             geometryChanged = true;
         }
     };
@@ -100,7 +104,7 @@ int main() {
     if (!glfwInit()) return -1;
 
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    GLFWwindow* window = glfwCreateWindow(1280, 720, "QuantumInteract Engine v1.2", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1280, 720, "QuantumInteract Engine v2.0", nullptr, nullptr);
     if (!window) return -1;
 
     IMGUI_CHECKVERSION();
@@ -115,45 +119,11 @@ int main() {
     ImGui_ImplGlfw_InitForOther(window, true);
     MetalRenderer renderer(window);
 
-    // mol.addAtom("C", simd_make_float3(0, 0, 0));
-
-    // mol.addAtom("C", simd_make_float3( 0.000f,  0.000f,  0.000f));
-    // mol.addAtom("H", simd_make_float3( 0.629f,  0.629f,  0.629f));
-    // mol.addAtom("H", simd_make_float3( 0.629f, -0.629f, -0.629f));
-    // mol.addAtom("H", simd_make_float3(-0.629f,  0.629f, -0.629f));
-    // mol.addAtom("H", simd_make_float3(-0.629f, -0.629f,  0.629f));
-
-    // mol.addAtom("O", simd_make_float3( 0.0000f,  0.0000f,  0.0000f));
-    // mol.addAtom("H", simd_make_float3( 0.0000f,  0.9584f,  0.0000f));
-    // mol.addAtom("H", simd_make_float3( 0.9264f, -0.2403f,  0.0000f));
-
-    // mol.addAtom("O", simd_make_float3(0.000f, 0.000f, 0.000f));
-    // mol.addAtom("O", simd_make_float3(1.207f, 0.000f, 0.000f));
-
-    // // Carbon Ring
-    // mol.addAtom("C", simd_make_float3( 1.397f,  0.000f,  0.000f));
-    // mol.addAtom("C", simd_make_float3( 0.699f,  1.210f,  0.000f));
-    // mol.addAtom("C", simd_make_float3(-0.699f,  1.210f,  0.000f));
-    // mol.addAtom("C", simd_make_float3(-1.397f,  0.000f,  0.000f));
-    // mol.addAtom("C", simd_make_float3(-0.699f, -1.210f,  0.000f));
-    // mol.addAtom("C", simd_make_float3( 0.699f, -1.210f,  0.000f));
-
-    // // Hydrogen Atoms (outer ring)
-    // mol.addAtom("H", simd_make_float3( 2.481f,  0.000f,  0.000f));
-    // mol.addAtom("H", simd_make_float3( 1.241f,  2.149f,  0.000f));
-    // mol.addAtom("H", simd_make_float3(-1.241f,  2.149f,  0.000f));
-    // mol.addAtom("H", simd_make_float3(-2.481f,  0.000f,  0.000f));
-    // mol.addAtom("H", simd_make_float3(-1.241f, -2.149f,  0.000f));
-    // mol.addAtom("H", simd_make_float3( 1.241f, -2.149f,  0.000f));
-
-    // // Add Oxygen and Hydrogen (Distance ~0.96 Angstroms)
-    // mol.addAtom("O", simd_make_float3(0.0000f, 0.0000f, 0.0000f));
-    // mol.addAtom("H", simd_make_float3(0.0000f, 0.9600f, 0.0000f));
-    // // Configure as a Radical
-    // // Charge = 0 (Neutral OH)
-    // // Multiplicity = 2 (Doublet / Radical)
-    // mol.assignElectrons(0, 2); 
-
+    mol.addAtom("C", simd_make_float3( 0.000f,  0.000f,  0.000f));
+    mol.addAtom("H", simd_make_float3( 0.629f,  0.629f,  0.629f));
+    mol.addAtom("H", simd_make_float3( 0.629f, -0.629f, -0.629f));
+    mol.addAtom("H", simd_make_float3(-0.629f,  0.629f, -0.629f));
+    mol.addAtom("H", simd_make_float3(-0.629f, -0.629f,  0.629f));
 
     solve_current_theory();
 
@@ -182,12 +152,19 @@ int main() {
             }
             
             if (currentTheory == 1) {
-                // Updated to use the new 'isConverged' flag from Physics.hpp
                 if (mol.isConverged) 
                     ImGui::TextColored(ImVec4(0, 1, 0, 1), "STATUS: UHF Converged");
                 else 
                     ImGui::TextColored(ImVec4(1, 0, 0, 1), "STATUS: Unconverged");
-                ImGui::Text("Last Delta E: %.8f", mol.lastDeltaE);
+                
+                ImGui::Text("Last Delta E: %.8f a.u.", mol.lastDeltaE);
+                ImGui::Separator();
+                
+                // Display Energies in physical standard units
+                ImGui::Text("Total Energy:      %.6f Hartrees", mol.totalEnergy);
+                ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "  (%.2f eV)", mol.totalEnergy * 27.2114f);
+                ImGui::Text("Electronic Energy: %.6f Hartrees", mol.electronicEnergy);
+                ImGui::Text("Nuclear Repulsion: %.6f Hartrees", mol.nuclearEnergy);
             }
         }
 
@@ -199,19 +176,17 @@ int main() {
             if (currentViewMode == 0) {
                 ImGui::SliderInt("MO Index", &selectedMOIdx, 0, std::max(0, maxIdx));
 
-                // --- NEW: Orbital Energy List ---
                 ImGui::TextColored(ImVec4(1, 1, 0, 1), "Orbital Energy Levels (Alpha):");
                 ImGui::BeginChild("EnergyList", ImVec2(0, 150), true);
                 for (int i = 0; i < (int)mol.orbitalEnergiesAlpha.size(); ++i) {
                     float energy = mol.orbitalEnergiesAlpha[i];
                     
-                    // Highlight the currently selected MO
                     bool isSelected = (i == selectedMOIdx);
                     
-                    // Color code: Occupied (Greenish) vs Virtual (Grey/Blue)
+                    // The multi-plicity auto-correction guarantees odd electrons label correctly here
                     ImVec4 color = (i < mol.numAlpha) ? ImVec4(0.4f, 1.0f, 0.4f, 1.0f) : ImVec4(0.7f, 0.7f, 1.0f, 1.0f);
                     
-                    if (isSelected) ImGui::Selectable("##hidden", true); // Visual highlight bar
+                    if (isSelected) ImGui::Selectable("##hidden", true);
                     ImGui::SameLine();
                     
                     ImGui::TextColored(color, "MO %d: %.3f eV %s", 
@@ -219,7 +194,6 @@ int main() {
                 }
                 ImGui::EndChild();
 
-                // Display HOMO-LUMO Gap if applicable
                 if (mol.numAlpha > 0 && mol.numAlpha < (int)mol.orbitalEnergiesAlpha.size()) {
                     float gap = mol.orbitalEnergiesAlpha[mol.numAlpha] - mol.orbitalEnergiesAlpha[mol.numAlpha - 1];
                     ImGui::Text("HOMO-LUMO Gap: %.3f eV", gap);
@@ -231,7 +205,7 @@ int main() {
                     ShellType st = mol.basisSet[selectedAOIdx].type;
                     if (st == ShellType::S) typeStr = "S (Spherical)";
                     else if (st <= ShellType::Pz) typeStr = "P (Lobed)";
-                    else typeStr = "D (Cloverleaf/Donut)";
+                    else typeStr = "D (Pure Cartesian)"; // Updated Label
                     
                     ImGui::Text("Orbital Type: %s", typeStr);
                 }
@@ -239,12 +213,12 @@ int main() {
             
             ImGui::Checkbox("Enable Clipping", (bool*)&uniforms.clippingActive);
             if (uniforms.clippingActive) {
-                ImGui::SliderFloat("Clip Z", &uniforms.clippingZ, -10.0f, 10.0f);
+                ImGui::SliderFloat("Clip Z", &uniforms.clippingZ, -20.0f, 20.0f);
             }
         }
 
         if (ImGui::CollapsingHeader("Camera & Interaction", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::SliderFloat("Zoom", &cameraDistance, -5.0f, 50.0f);
+            ImGui::SliderFloat("Zoom", &cameraDistance, -5.0f, 100.0f);
             ImGui::SliderFloat("Yaw", &cameraYaw, -M_PI, M_PI);
             ImGui::SliderFloat("Pitch", &cameraPitch, -M_PI * 0.5f, M_PI * 0.5f);
             
@@ -256,13 +230,14 @@ int main() {
         }
 
         if (ImGui::CollapsingHeader("Scene Management")) {
-            if (ImGui::Button("Add H")) mol.addAtom("H", {2,0,0});
+            // Note: Inputs to addAtom are in Angstroms, Physics.cpp auto-converts to Bohrs internally!
+            if (ImGui::Button("Add H")) mol.addAtom("H", {1,0,0});
             ImGui::SameLine();
-            if (ImGui::Button("Add C")) mol.addAtom("C", {2,0,0});
+            if (ImGui::Button("Add C")) mol.addAtom("C", {1,0,0});
             ImGui::SameLine();
-            if (ImGui::Button("Add O")) mol.addAtom("O", {2,0,0});
+            if (ImGui::Button("Add O")) mol.addAtom("O", {1,0,0});
             ImGui::SameLine();
-            if (ImGui::Button("Add Kr")) mol.addAtom("Kr", {2,0,0}); 
+            if (ImGui::Button("Add Kr")) mol.addAtom("Kr", {1,0,0}); 
 
             if (ImGui::Button("Clear Molecule")) {
                 mol.atoms.clear();
@@ -277,15 +252,13 @@ int main() {
         glfwGetFramebufferSize(window, &width, &height);
         float aspect = (float)width / (float)height;
         
-        simd_float4x4 proj = make_perspective(45.0f * (M_PI / 180.0f), aspect, 0.1f, 100.0f);
+        simd_float4x4 proj = make_perspective(45.0f * (M_PI / 180.0f), aspect, 0.1f, 150.0f);
         simd_float4x4 view = make_view_matrix(cameraDistance, cameraYaw, cameraPitch);
 
-        // --- UPDATED RAYMARCHING UNIFORMS ---
         uniforms.mvp = simd_mul(proj, view);
         uniforms.invView = simd_inverse(view);
         uniforms.invProj = simd_inverse(proj);
         
-        // Extract camera position from inverse view matrix (Column 3)
         uniforms.cameraPos = simd_make_float4(uniforms.invView.columns[3].x, 
                                              uniforms.invView.columns[3].y, 
                                              uniforms.invView.columns[3].z, 

@@ -10,24 +10,33 @@ static constexpr float HARTREE_TO_EV = 27.2114f;
 
 // --- Helper Functions ---
 
+// Returns the Valence State Ionization Potential (VSIP) in Hartrees
 float getVSIP(const Molecule& mol, const BasisFunction& bf) {
     int z = mol.atoms[bf.atomIndex].atomicNumber;
     ShellType type = bf.type;
     float alpha = bf.primitives[0].alpha;
 
-    if (z == 1) return VSIP::H_1s;
-    if (z == 6 || z == 8) {
-        if (alpha > 50.0f) return -11.0f; 
-        return (type == ShellType::S) ? VSIP::C_2s : VSIP::C_2p;
+    if (z == 1) return -0.500f; // H 1s (~ -13.6 eV)
+    
+    if (z == 6) { // Carbon
+        if (alpha > 50.0f) return -10.500f; // C 1s Core (~ -285 eV)
+        return (type == ShellType::S) ? -0.703f : -0.433f; // C 2s, 2p
     }
-    if (z == 36) {
-        if (alpha > 2000.0f) return -70.0f; 
-        if (alpha > 500.0f)  return -25.0f; 
-        if (alpha > 100.0f)  return -12.0f; 
-        if (type >= ShellType::Dxy && type <= ShellType::Dz2) return -3.50f; 
-        return (type == ShellType::S) ? -1.01f : -0.52f;
+    
+    if (z == 8) { // Oxygen
+        if (alpha > 50.0f) return -20.000f; // O 1s Core (~ -544 eV)
+        return (type == ShellType::S) ? -1.187f : -0.583f; // O 2s, 2p
     }
-    return -0.5f;
+    
+    if (z == 36) { // Krypton
+        if (alpha > 2000.0f) return -526.0f; // Kr 1s Core (~ -14.3 keV)
+        if (alpha > 500.0f)  return -70.0f;  // Kr 2s/2p approx
+        if (alpha > 100.0f)  return -10.0f;  // Kr 3s/3p approx
+        if (type >= ShellType::Dxx && type <= ShellType::Dyz) return -3.50f; // Kr 3d
+        return (type == ShellType::S) ? -1.01f : -0.52f; // Kr 4s, 4p
+    }
+    
+    return -0.5f; // Fallback
 }
 
 Eigen::MatrixXf computeOrthogonalizer(const Eigen::MatrixXf& S) {
@@ -57,7 +66,7 @@ void solveEHT(Molecule& mol) {
 
     Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXf> es(H, mol.overlapMatrix);
 
-    // --- NEW: Capture Energies ---
+    // Capture Energies in eV
     mol.orbitalEnergiesAlpha.clear();
     mol.orbitalEnergiesBeta.clear();
     for (int i = 0; i < N; ++i) {
@@ -70,7 +79,7 @@ void solveEHT(Molecule& mol) {
     mol.densityMatrixAlpha = Eigen::MatrixXf::Zero(N, N);
     mol.densityMatrixBeta = Eigen::MatrixXf::Zero(N, N);
     
-    // Assign electrons to Alpha
+    // Assign electrons to Alpha and Beta
     for (int i = 0; i < N; ++i) {
         for (int j = 0; j < N; ++j) {
             for (int m = 0; m < mol.numAlpha; ++m) {
@@ -89,7 +98,7 @@ void solveUHF(Molecule& mol, int maxIterations, float tolerance) {
     // 1. Seed with EHT if density is empty
     if (mol.densityMatrixAlpha.norm() < 1e-3) {
         solveEHT(mol);
-        // Break Spin Symmetry: slightly perturb the Beta density
+        // Break Spin Symmetry: slightly perturb the Beta density to allow unrestricted convergence
         mol.densityMatrixBeta *= 0.95f; 
     }
 
@@ -110,7 +119,7 @@ void solveUHF(Molecule& mol, int maxIterations, float tolerance) {
         Eigen::MatrixXf Gb = Eigen::MatrixXf::Zero(N, N);
         Eigen::MatrixXf P_total = mol.densityMatrixAlpha + mol.densityMatrixBeta;
 
-        // 2. Build Fock Matrices (Pople-Nesbet)
+        // 2. Build Fock Matrices (Pople-Nesbet Equations)
         for (int i = 0; i < N; ++i) {
             for (int j = 0; j <= i; ++j) {
                 for (int k = 0; k < N; ++k) {
@@ -131,15 +140,14 @@ void solveUHF(Molecule& mol, int maxIterations, float tolerance) {
         Eigen::MatrixXf Fb = Hcore + Gb;
 
         // 3. Diagonalize both Alpha and Beta
-        // --- FIXED LAMBDA SIGNATURE BELOW ---
         auto solve_spin = [&](const Eigen::MatrixXf& F, int occCount, 
                              Eigen::MatrixXf& C_out, Eigen::MatrixXf& P_out, 
-                             std::vector<float>& E_out) { // Added E_out here
+                             std::vector<float>& E_out) {
             Eigen::MatrixXf F_prime = X.transpose() * F * X;
             Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> es(F_prime);
             C_out = X * es.eigenvectors();
             
-            // Capture Energies
+            // Capture Energies in eV
             E_out.clear();
             for (int i = 0; i < N; ++i) {
                 E_out.push_back(es.eigenvalues()[i] * HARTREE_TO_EV);
@@ -151,6 +159,7 @@ void solveUHF(Molecule& mol, int maxIterations, float tolerance) {
                     for (int m = 0; m < occCount; ++m)
                         P_new(i, j) += C_out(i, m) * C_out(j, m);
             
+            // Simple Density Mixing (Damping) to stabilize convergence
             P_out = 0.5f * P_new + 0.5f * P_out;
         };
 
@@ -160,7 +169,7 @@ void solveUHF(Molecule& mol, int maxIterations, float tolerance) {
         // Call for Beta
         solve_spin(Fb, mol.numBeta, mol.coefficientMatrixBeta, mol.densityMatrixBeta, mol.orbitalEnergiesBeta);
 
-        // 4. Calculate UHF Electronic Energy
+        // 4. Calculate UHF Total Electronic Energy
         float energy = 0.0f;
         for (int i = 0; i < N; ++i) {
             for (int j = 0; j < N; ++j) {
@@ -174,6 +183,7 @@ void solveUHF(Molecule& mol, int maxIterations, float tolerance) {
         mol.electronicEnergy = energy;
         mol.totalEnergy = mol.nuclearEnergy + mol.electronicEnergy;
 
+        // Convergence check (iter > 1 ensures we don't false-flag on the first damped step)
         if (deltaE < tolerance && iter > 1) {
             mol.isConverged = true;
             return;

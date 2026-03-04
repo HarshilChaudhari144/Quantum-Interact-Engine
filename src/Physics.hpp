@@ -6,17 +6,22 @@
 #include <simd/simd.h>
 #include <Eigen/Dense>
 
+// --- Physical Constants ---
+constexpr float ANGSTROM_TO_BOHR = 1.8897259886f;
+constexpr float BOHR_TO_ANGSTROM = 1.0f / ANGSTROM_TO_BOHR;
+
 // Standard STO-3G: 3 Primitives per Contracted Gaussian
 struct GaussianPrimitive {
     float alpha; // Exponent
     float d;     // Contraction coefficient
 };
 
-// ShellType expanded to include d-orbitals (l=2)
+// ShellType expanded to include the 6 pure Cartesian d-orbitals (l=2)
 enum class ShellType { 
     S = 0, 
     Px = 1, Py = 2, Pz = 3,
-    Dxy = 4, Dyz = 5, Dzx = 6, Dx2y2 = 7, Dz2 = 8 
+    Dxx = 4, Dyy = 5, Dzz = 6, 
+    Dxy = 7, Dxz = 8, Dyz = 9 
 };
 
 struct BasisFunction {
@@ -30,12 +35,12 @@ struct BasisFunction {
 struct GPUBasisFunction {
     simd_float4 center;     // .xyz = position, .w = ShellType (cast to float)
     simd_float4 alphas;     // [0..2] = exponents, [3] = padding/unused
-    simd_float4 coeffs;     // [0..2] = contraction coefficients, [3] = padding/unused
+    simd_float4 coeffs;     // [0..2] = contraction coefficients,[3] = padding/unused
 };
 
 struct Atom {
     std::string element;
-    simd_float3 position;
+    simd_float3 position; // Now explicitly stored in Bohrs internally
     int atomicNumber;
 };
 
@@ -45,10 +50,10 @@ public:
     std::vector<BasisFunction> basisSet;
 
     // --- Quantum Matrices (UHF Dual-Spin System) ---
-    Eigen::MatrixXf overlapMatrix;        // S (Shared by both spins)
+    Eigen::MatrixXf overlapMatrix;          // S (Shared by both spins)
     
-    Eigen::MatrixXf densityMatrixAlpha;   // P_alpha
-    Eigen::MatrixXf densityMatrixBeta;    // P_beta
+    Eigen::MatrixXf densityMatrixAlpha;     // P_alpha
+    Eigen::MatrixXf densityMatrixBeta;      // P_beta
     
     Eigen::MatrixXf coefficientMatrixAlpha; // C_alpha
     Eigen::MatrixXf coefficientMatrixBeta;  // C_beta
@@ -63,12 +68,12 @@ public:
 
     // --- Energy State ---
     float totalEnergy = 0.0f;
-    float nuclearEnergy = 0.0f;
-    float electronicEnergy = 0.0f;
+    float nuclearEnergy = 0.0f;       // Will be calculated in Hartrees
+    float electronicEnergy = 0.0f;    // Will be calculated in Hartrees
     
     // --- Lifecycle/Sync Flags ---
     uint32_t geometryVersion = 0;
-    bool isConverged = false;      // Renamed from isRHFConverged
+    bool isConverged = false;      
     int lastIterationCount = 0;   
     float lastDeltaE = 0.0f;      
 

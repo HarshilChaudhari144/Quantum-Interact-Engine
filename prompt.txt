@@ -1102,7 +1102,29 @@ int main() {
     // mol.addAtom("H", simd_make_float3(-0.629f,  0.629f, -0.629f));
     // mol.addAtom("H", simd_make_float3(-0.629f, -0.629f,  0.629f));
 
-   
+    // mol.addAtom("O", simd_make_float3( 0.0000f,  0.0000f,  0.0000f));
+    // mol.addAtom("H", simd_make_float3( 0.0000f,  0.9584f,  0.0000f));
+    // mol.addAtom("H", simd_make_float3( 0.9264f, -0.2403f,  0.0000f));
+
+    // mol.addAtom("O", simd_make_float3(0.000f, 0.000f, 0.000f));
+    // mol.addAtom("O", simd_make_float3(1.207f, 0.000f, 0.000f));
+
+    // // Carbon Ring
+    // mol.addAtom("C", simd_make_float3( 1.397f,  0.000f,  0.000f));
+    // mol.addAtom("C", simd_make_float3( 0.699f,  1.210f,  0.000f));
+    // mol.addAtom("C", simd_make_float3(-0.699f,  1.210f,  0.000f));
+    // mol.addAtom("C", simd_make_float3(-1.397f,  0.000f,  0.000f));
+    // mol.addAtom("C", simd_make_float3(-0.699f, -1.210f,  0.000f));
+    // mol.addAtom("C", simd_make_float3( 0.699f, -1.210f,  0.000f));
+
+    // // Hydrogen Atoms (outer ring)
+    // mol.addAtom("H", simd_make_float3( 2.481f,  0.000f,  0.000f));
+    // mol.addAtom("H", simd_make_float3( 1.241f,  2.149f,  0.000f));
+    // mol.addAtom("H", simd_make_float3(-1.241f,  2.149f,  0.000f));
+    // mol.addAtom("H", simd_make_float3(-2.481f,  0.000f,  0.000f));
+    // mol.addAtom("H", simd_make_float3(-1.241f, -2.149f,  0.000f));
+    // mol.addAtom("H", simd_make_float3( 1.241f, -2.149f,  0.000f));
+
     // // Add Oxygen and Hydrogen (Distance ~0.96 Angstroms)
     // mol.addAtom("O", simd_make_float3(0.0000f, 0.0000f, 0.0000f));
     // mol.addAtom("H", simd_make_float3(0.0000f, 0.9600f, 0.0000f));
@@ -1502,4 +1524,4 @@ void MetalRenderer::render(const Molecule& mol, const GlobalUniforms& uniforms) 
 }
 ```
 ---
-For the Current code, can you go through the scientific part related to maths, quantum physics, quantum chemistry and figure out how accurate the code is. Also what can we do to make it more accurate yet computationally not so expensive, something along the lines of Post-Hartree-Fock and Density Functional Theory. Use the internet for researching. Thorughly go through the code and anlyse it properly for this. Explain (no code)
+Go through the code thoroughly and keep in mind your focus is to find the accuracy in terms of physics and chemistry. currently the energy calculation and related things don't work exactly as per the experimental data. there is massive gap. for example, if the scene has a single H atom, it shows energy properly saying -13.606 eV (althoug it says [VIR] so that's also an issue). but if i use a water molecule then the energy for the 0th molecular orbital says -304eV (massively wrong). there are various other wrong things physics, chemistry and maths wise. find out all those wrong things and explain to me what is wrong and how can we correct it. explain in detail (no code yet)
