@@ -1,4 +1,5 @@
 #include "Physics.hpp"
+#include "Integrals.hpp"
 #include <iostream>
 #include <cmath>
 #include <algorithm>
@@ -8,16 +9,20 @@
 #endif
 
 // Helper to calculate the normalization constant for a specific primitive Gaussian.
-// This ensures <phi|phi> = 1 for the primitive before contraction.
 static float calculatePrimitiveNorm(float alpha, ShellType type) {
     float sNorm = std::pow(2.0f * alpha / (float)M_PI, 0.75f);
     switch (type) {
         case ShellType::S: return sNorm;
         case ShellType::Px: case ShellType::Py: case ShellType::Pz:
             return sNorm * std::sqrt(4.0f * alpha);
+        // Cartesian D-orbitals
         case ShellType::Dxx: case ShellType::Dyy: case ShellType::Dzz:
             return sNorm * (4.0f * alpha) / std::sqrt(3.0f);
         case ShellType::Dxy: case ShellType::Dxz: case ShellType::Dyz:
+            return sNorm * (4.0f * alpha);
+        // Spherical D-orbitals (Normalized to the same factor as Cartesian cross-terms)
+        case ShellType::Dz2: case ShellType::Dx2y2: 
+        case ShellType::Dxy_s: case ShellType::Dxz_s: case ShellType::Dyz_s:
             return sNorm * (4.0f * alpha);
         default: return sNorm;
     }
@@ -35,6 +40,7 @@ void Molecule::addAtom(std::string element, simd_float3 pos) {
     
     geometryVersion++;
     isConverged = false; 
+    resetDIIS(); // Critical: History is invalid for new geometry
     
     buildBasisSet();
     assignElectrons(0, 1); 
@@ -48,8 +54,9 @@ void Molecule::updateAtomPosition(int index, simd_float3 newPos) {
         
         geometryVersion++;
         isConverged = false;
+        resetDIIS(); // Critical: History is invalid for moved atoms
         
-        buildBasisSet(); // Rebuild entirely to update all grids and aux sets
+        buildBasisSet(); 
         calculateNuclearRepulsion();
     }
 }
@@ -82,7 +89,6 @@ void Molecule::buildBasisSet() {
         overlapMatrix = Eigen::MatrixXf::Identity(N, N);
     }
     
-    // --- NEW: Generate Advanced Sub-Systems ---
     buildAuxiliaryBasis();
     buildIntegrationGrid();
 }
@@ -91,10 +97,9 @@ void Molecule::buildAuxiliaryBasis() {
     auxiliaryBasisSet.clear();
     auto add_aux = [&](int atomIdx, simd_float3 pos, ShellType type, float alpha) {
         float norm_d = calculatePrimitiveNorm(alpha, type);
-        auxiliaryBasisSet.push_back({pos, type, {{alpha, norm_d}}, atomIdx});
+        auxiliaryBasisSet.push_back({pos, type, {{alpha, norm_d}}, atomIdx, false});
     };
 
-    // Even-tempered auxiliary basis for RI Density Fitting
     float alphas[] = { 10.0f, 2.5f, 0.6f, 0.15f };
     for (int i = 0; i < (int)atoms.size(); ++i) {
         simd_float3 p = atoms[i].position;
@@ -110,27 +115,30 @@ void Molecule::buildAuxiliaryBasis() {
 void Molecule::buildIntegrationGrid() {
     integrationGrid.clear();
     
-    // Basic Euler-Maclaurin radial + Octahedral angular quadrature.
-    // (A full DFT engine replaces this with a 302-point Lebedev-Laikov grid).
-    const int numRadial = 25; 
-    const float R_max = 5.0f; // Limit integration boundary in bohrs
+    // --- Advanced Lebedev-Becke Quadrature ---
+    const int numRadial = 30; 
+    const float R_max = 6.0f; 
     
-    simd_float3 angularPoints[6] = {
-        {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
-    };
-    float angularWeight = (4.0f * M_PI) / 6.0f;
+    // Standard 50-point Lebedev Grid (Order 11)
+    std::vector<Integrals::LebedevPoint> lebedev = Integrals::getLebedevGrid(11);
+    float dr = R_max / (float)numRadial;
 
-    for (const auto& atom : atoms) {
-        for (int i = 1; i <= numRadial; ++i) {
-            float r = R_max * (float)i / (float)numRadial;
-            float radialWeight = (R_max / numRadial) * (r * r); // Jacobian: r^2 dr
+    for (int i = 0; i < (int)atoms.size(); ++i) {
+        for (int r_step = 1; r_step <= numRadial; ++r_step) {
+            float r = (float)r_step * dr;
+            // Radial volume element: 4*PI * r^2 * dr
+            float radialWeight = 4.0f * (float)M_PI * r * r * dr;
 
-            for (int j = 0; j < 6; ++j) {
-                simd_float3 pos = atom.position + angularPoints[j] * r;
-                // Basic grid weight mapping.
-                // Full implementation would apply Becke partitioning weights here.
-                float w = radialWeight * angularWeight;
-                integrationGrid.push_back({pos, w});
+            for (const auto& lp : lebedev) {
+                simd_float3 pos = atoms[i].position + lp.pos * r;
+                
+                // Calculate Becke fuzzy-voronoi weight
+                float beckeW = Integrals::calculateBeckeWeight(*this, i, pos);
+                
+                if (beckeW > 1e-6f) {
+                    float totalWeight = radialWeight * lp.w * beckeW;
+                    integrationGrid.push_back({pos, totalWeight});
+                }
             }
         }
     }
@@ -152,9 +160,9 @@ void Molecule::calculateNuclearRepulsion() {
 }
 
 void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
-    auto add_shell = [&](ShellType type, std::vector<GaussianPrimitive> prims) {
+    auto add_shell = [&](ShellType type, std::vector<GaussianPrimitive> prims, bool isSph = false) {
         for (auto& p : prims) p.d *= calculatePrimitiveNorm(p.alpha, type);
-        basisSet.push_back({pos, type, prims, atomIdx});
+        basisSet.push_back({pos, type, prims, atomIdx, isSph});
     };
 
     if (atomicNumber == 1) {
@@ -163,28 +171,26 @@ void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
     else if (atomicNumber == 6 || atomicNumber == 8) {
         float s1_alpha = (atomicNumber == 6) ? 71.6168f : 130.7093f;
         float s2_alpha = (atomicNumber == 6) ? 3.42525f : 5.03315f;
-        
         add_shell(ShellType::S, {{s1_alpha, 0.15433f}, {s1_alpha*0.18f, 0.53533f}, {s1_alpha*0.045f, 0.44463f}});
         add_shell(ShellType::S, {{s2_alpha, -0.09996f}, {s2_alpha*0.18f, 0.39951f}, {s2_alpha*0.045f, 0.73603f}});
-        
         std::vector<GaussianPrimitive> pPrims = {{s2_alpha, 0.15591f}, {s2_alpha*0.18f, 0.60768f}, {s2_alpha*0.045f, 0.39195f}};
         add_shell(ShellType::Px, pPrims); add_shell(ShellType::Py, pPrims); add_shell(ShellType::Pz, pPrims);
     }
-    else if (atomicNumber == 36) {
+    else if (atomicNumber == 36) { // Krypton with Spherical D-orbitals
         float a1s = 2600.0f, a2sp = 550.0f, a3sp = 120.0f, a3d = 52.0f, a4sp = 3.8f;
         add_shell(ShellType::S, {{a1s, 0.15f}, {a1s*0.25f, 0.53f}, {a1s*0.08f, 0.44f}});
         add_shell(ShellType::S, {{a2sp, -0.10f}, {a2sp*0.25f, 0.40f}, {a2sp*0.08f, 0.73f}});
-        
         std::vector<GaussianPrimitive> p2Prims = {{a2sp, 0.15f}, {a2sp*0.25f, 0.60f}, {a2sp*0.08f, 0.39f}};
         add_shell(ShellType::Px, p2Prims); add_shell(ShellType::Py, p2Prims); add_shell(ShellType::Pz, p2Prims);
-
         add_shell(ShellType::S, {{a3sp, -0.15f}, {a3sp*0.25f, 0.45f}, {a3sp*0.08f, 0.80f}});
         std::vector<GaussianPrimitive> p3Prims = {{a3sp, 0.20f}, {a3sp*0.25f, 0.65f}, {a3sp*0.08f, 0.45f}};
         add_shell(ShellType::Px, p3Prims); add_shell(ShellType::Py, p3Prims); add_shell(ShellType::Pz, p3Prims);
         
+        // 5 Spherical D-Orbitals replace 6 Cartesian
         std::vector<GaussianPrimitive> d3Prims = {{a3d, 0.31f}, {a3d*0.25f, 0.58f}, {a3d*0.08f, 0.21f}};
-        add_shell(ShellType::Dxx, d3Prims); add_shell(ShellType::Dyy, d3Prims); add_shell(ShellType::Dzz, d3Prims);
-        add_shell(ShellType::Dxy, d3Prims); add_shell(ShellType::Dxz, d3Prims); add_shell(ShellType::Dyz, d3Prims);
+        add_shell(ShellType::Dz2, d3Prims, true); add_shell(ShellType::Dxz_s, d3Prims, true); 
+        add_shell(ShellType::Dyz_s, d3Prims, true); add_shell(ShellType::Dx2y2, d3Prims, true); 
+        add_shell(ShellType::Dxy_s, d3Prims, true);
         
         add_shell(ShellType::S, {{a4sp, -0.20f}, {a4sp*0.25f, 0.50f}, {a4sp*0.08f, 0.85f}});
         std::vector<GaussianPrimitive> p4Prims = {{a4sp, 0.25f}, {a4sp*0.25f, 0.70f}, {a4sp*0.08f, 0.55f}};
@@ -193,40 +199,36 @@ void Molecule::addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx) {
 }
 
 void Molecule::add631G(int atomicNumber, simd_float3 pos, int atomIdx) {
-    auto add_shell = [&](ShellType type, std::vector<GaussianPrimitive> prims) {
+    auto add_shell = [&](ShellType type, std::vector<GaussianPrimitive> prims, bool isSph = false) {
         for (auto& p : prims) p.d *= calculatePrimitiveNorm(p.alpha, type);
-        basisSet.push_back({pos, type, prims, atomIdx});
+        basisSet.push_back({pos, type, prims, atomIdx, isSph});
     };
 
-    if (atomicNumber == 1) { // Hydrogen 6-31G
-        add_shell(ShellType::S, {{18.7311f, 0.03349f}, {2.82539f, 0.23473f}, {0.64012f, 0.81376f}}); // Inner (3)
-        add_shell(ShellType::S, {{0.16128f, 1.0f}}); // Outer (1)
+    if (atomicNumber == 1) { 
+        add_shell(ShellType::S, {{18.7311f, 0.03349f}, {2.82539f, 0.23473f}, {0.64012f, 0.81376f}});
+        add_shell(ShellType::S, {{0.16128f, 1.0f}});
     } 
-    else if (atomicNumber == 6) { // Carbon 6-31G
+    else if (atomicNumber == 6) { 
         add_shell(ShellType::S, {{3047.52f, 0.00183f}, {457.369f, 0.01404f}, {103.948f, 0.06884f}, 
-                                 {29.2101f, 0.23218f}, {9.28666f, 0.46794f}, {3.16392f, 0.36231f}}); // Core 1s
-        
+                                 {29.2101f, 0.23218f}, {9.28666f, 0.46794f}, {3.16392f, 0.36231f}}); 
         std::vector<GaussianPrimitive> sp_s = {{7.86827f, -0.11933f}, {1.88128f, -0.16085f}, {0.54425f, 1.14345f}};
         std::vector<GaussianPrimitive> sp_p = {{7.86827f, 0.06900f}, {1.88128f, 0.31642f}, {0.54425f, 0.74431f}};
-        add_shell(ShellType::S, sp_s); // Inner 2s
-        add_shell(ShellType::Px, sp_p); add_shell(ShellType::Py, sp_p); add_shell(ShellType::Pz, sp_p); // Inner 2p
-        
-        add_shell(ShellType::S, {{0.16871f, 1.0f}}); // Outer 2s
-        add_shell(ShellType::Px, {{0.16871f, 1.0f}}); add_shell(ShellType::Py, {{0.16871f, 1.0f}}); add_shell(ShellType::Pz, {{0.16871f, 1.0f}}); // Outer 2p
+        add_shell(ShellType::S, sp_s);
+        add_shell(ShellType::Px, sp_p); add_shell(ShellType::Py, sp_p); add_shell(ShellType::Pz, sp_p);
+        add_shell(ShellType::S, {{0.16871f, 1.0f}}); 
+        add_shell(ShellType::Px, {{0.16871f, 1.0f}}); add_shell(ShellType::Py, {{0.16871f, 1.0f}}); add_shell(ShellType::Pz, {{0.16871f, 1.0f}});
     } 
-    else if (atomicNumber == 8) { // Oxygen 6-31G
+    else if (atomicNumber == 8) { 
         add_shell(ShellType::S, {{5484.67f, 0.00183f}, {825.235f, 0.01395f}, {188.047f, 0.06844f}, 
-                                 {52.9645f, 0.23271f}, {16.8975f, 0.47019f}, {5.79742f, 0.35852f}}); // Core 1s
-        
+                                 {52.9645f, 0.23271f}, {16.8975f, 0.47019f}, {5.79742f, 0.35852f}});
         std::vector<GaussianPrimitive> sp_s = {{15.5396f, -0.11448f}, {3.59993f, -0.16540f}, {1.01376f, 1.14810f}};
         std::vector<GaussianPrimitive> sp_p = {{15.5396f, 0.06606f}, {3.59993f, 0.31060f}, {1.01376f, 0.74970f}};
-        add_shell(ShellType::S, sp_s); // Inner 2s
-        add_shell(ShellType::Px, sp_p); add_shell(ShellType::Py, sp_p); add_shell(ShellType::Pz, sp_p); // Inner 2p
-        
-        add_shell(ShellType::S, {{0.27001f, 1.0f}}); // Outer 2s
-        add_shell(ShellType::Px, {{0.27001f, 1.0f}}); add_shell(ShellType::Py, {{0.27001f, 1.0f}}); add_shell(ShellType::Pz, {{0.27001f, 1.0f}}); // Outer 2p
+        add_shell(ShellType::S, sp_s);
+        add_shell(ShellType::Px, sp_p); add_shell(ShellType::Py, sp_p); add_shell(ShellType::Pz, sp_p);
+        add_shell(ShellType::S, {{0.27001f, 1.0f}});
+        add_shell(ShellType::Px, {{0.27001f, 1.0f}}); add_shell(ShellType::Py, {{0.27001f, 1.0f}}); add_shell(ShellType::Pz, {{0.27001f, 1.0f}});
     } else {
-        addSTO3G(atomicNumber, pos, atomIdx); // Fallback to STO-3G for unsupported atoms
+        addSTO3G(atomicNumber, pos, atomIdx); 
     }
 }
 

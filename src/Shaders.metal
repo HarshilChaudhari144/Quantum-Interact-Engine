@@ -3,12 +3,12 @@ using namespace metal;
 
 // Matches Physics.hpp GPUBasisFunction
 struct GPUBasisFunction {
-    float4 center;     // .xyz = position, .w = type
+    float4 center;     // .xyz = position, .w = ShellType
     float4 alphas;     // .xyz = 3 alpha primitives
     float4 coeffs;     // .xyz = 3 contraction coefficients
 };
 
-// Matches Renderer.hpp GlobalUniforms (272 bytes)
+// Matches Renderer.hpp GlobalUniforms
 struct GlobalUniforms {
     float4x4 mvp;
     float4x4 invView;
@@ -35,33 +35,51 @@ float get_norm(float alpha, int type) {
     float s_norm = pow(2.0 * alpha / 3.14159265, 0.75);
     if (type == 0) return s_norm; // S
     if (type <= 3) return s_norm * sqrt(4.0 * alpha); // Px, Py, Pz
-    if (type <= 6) return s_norm * (4.0 * alpha) / sqrt(3.0); // Dxx, Dyy, Dzz (Cartesian pure quadratic)
-    return s_norm * (4.0 * alpha); // Dxy, Dxz, Dyz (Cartesian cross)
+    
+    // Both Cartesian (4-9) and Spherical (10-14) D-orbitals 
+    // use the same base normalization for their components.
+    if (type <= 6) return s_norm * (4.0 * alpha) / sqrt(3.0); // Dxx, Dyy, Dzz
+    return s_norm * (4.0 * alpha); // Dxy, Dxz, Dyz and all Spherical D
 }
 
 float evaluate_phi(float3 p, GPUBasisFunction bf) {
-    float3 r_vec = p - bf.center.xyz;
-    float r2 = dot(r_vec, r_vec);
-    int type = int(bf.center.w + 0.5); // +0.5 ensures safe float-to-int rounding
+    float3 r = p - bf.center.xyz;
+    float r2 = dot(r, r);
+    int type = int(bf.center.w + 0.5);
     
+    // Radial Part (Contracted Gaussian)
     float phi = 0.0;
     for(int i = 0; i < 3; i++) {
-        phi += bf.coeffs[i] * get_norm(bf.alphas[i], type) * exp(-bf.alphas[i] * r2);
+        if (bf.alphas[i] > 0.0) {
+            phi += bf.coeffs[i] * get_norm(bf.alphas[i], type) * exp(-bf.alphas[i] * r2);
+        }
     }
     
-    // Apply exact Cartesian spatial polynomials
-    if (type == 0); // S-orbital: scalar 1.0
-    else if (type == 1) phi *= r_vec.x;
-    else if (type == 2) phi *= r_vec.y;
-    else if (type == 3) phi *= r_vec.z;
-    else if (type == 4) phi *= (r_vec.x * r_vec.x);
-    else if (type == 5) phi *= (r_vec.y * r_vec.y);
-    else if (type == 6) phi *= (r_vec.z * r_vec.z);
-    else if (type == 7) phi *= (r_vec.x * r_vec.y);
-    else if (type == 8) phi *= (r_vec.x * r_vec.z);
-    else if (type == 9) phi *= (r_vec.y * r_vec.z);
+    // Spatial Polynomial Part (Angular)
+    float spatial = 1.0;
     
-    return phi;
+    if (type == 0); // S: 1.0
+    else if (type == 1) spatial = r.x; // Px
+    else if (type == 2) spatial = r.y; // Py
+    else if (type == 3) spatial = r.z; // Pz
+    
+    // Cartesian D-Orbitals (Standard 6)
+    else if (type == 4) spatial = r.x * r.x; // Dxx
+    else if (type == 5) spatial = r.y * r.y; // Dyy
+    else if (type == 6) spatial = r.z * r.z; // Dzz
+    else if (type == 7) spatial = r.x * r.y; // Dxy
+    else if (type == 8) spatial = r.x * r.z; // Dxz
+    else if (type == 9) spatial = r.y * r.z; // Dyz
+    
+    // --- NEW: Spherical D-Orbitals (Pure 5) ---
+    // These mappings match Integrals.cpp expansion logic
+    else if (type == 10) spatial = (r.z * r.z) - 0.5*(r.x * r.x) - 0.5*(r.y * r.y); // Dz2
+    else if (type == 11) spatial = r.x * r.z; // Dxz_s
+    else if (type == 12) spatial = r.y * r.z; // Dyz_s
+    else if (type == 13) spatial = 0.5 * sqrt(3.0) * (r.x * r.x - r.y * r.y); // Dx2y2
+    else if (type == 14) spatial = r.x * r.y; // Dxy_s
+    
+    return phi * spatial;
 }
 
 // --- VOXELIZATION COMPUTE KERNEL ---
@@ -81,13 +99,13 @@ kernel void voxelize_comp(uint3 tid [[thread_position_in_grid]],
     float val = 0.0;
     int N = uni.basisCount;
 
-    if (uni.viewMode == 0) { // MO Mode (Visualizing Alpha set)
+    if (uni.viewMode == 0) { // MO Mode
         for (int mu = 0; mu < N; mu++) {
             val += matrixData[mu * N + uni.selectedMO] * evaluate_phi(p, bfs[mu]);
         }
     } 
-    else if (uni.viewMode == 1) { // Total Density Mode (P_alpha + P_beta sum)
-        // INCREASED limit from 64 to 256 to support 6-31G basis sets without UB/crash
+    else if (uni.viewMode == 1) { // Total Density Mode
+        // We use a local cache for basis evaluations to reduce redundant math
         float phis[256];
         int limit = min(N, 256);
         for(int mu=0; mu<limit; mu++) phis[mu] = evaluate_phi(p, bfs[mu]);
@@ -107,7 +125,7 @@ kernel void voxelize_comp(uint3 tid [[thread_position_in_grid]],
     voxelTex.write(val, tid);
 }
 
-// --- RENDER PIPELINE ---
+// --- RENDER PIPELINE (Raymarching) ---
 
 struct VertexOut {
     float4 pos [[position]];
@@ -134,7 +152,7 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
     float3 rayDir = normalize((uni.invView * float4(target_view.xyz, 0.0)).xyz);
     
     const int maxSteps = 128; 
-    const float stepSize = 0.18; // Keep consistent step size for performance
+    const float stepSize = 0.22; // Adjusted for larger 6-31G grids
     float3 accumColor = float3(0.0);
     float accumAlpha = 0.0;
     
@@ -149,23 +167,22 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
 
         float3 uvw = (p - uni.gridMin.xyz) / (uni.gridMax.xyz - uni.gridMin.xyz);
         
-        // Boundary Check
         if (any(uvw < 0.0) || any(uvw > 1.0)) {
-            if (t > 15.0) break; 
+            if (t > 30.0) break; // Extended range for diffuse orbitals
             continue;
         }
 
         float val = voxelTexture.sample(s, uvw).r;
         
-        float3 stepColor = (uni.viewMode == 1) ? float3(0.85, 0.95, 1.0) : 
-                          ((val > 0) ? float3(0.0, 0.8, 1.0) : float3(1.0, 0.0, 0.8));
+        // Color mapping: Cyan/White for Density, Blue/Magenta for MO Phases
+        float3 stepColor = (uni.viewMode == 1) ? float3(0.8, 0.9, 1.0) : 
+                          ((val > 0) ? float3(0.0, 0.7, 1.0) : float3(1.0, 0.0, 0.6));
 
-        // Soft Edge Fade: Forces density to zero near the voxel box walls
         float3 edgeDist = min(uvw, 1.0 - uvw);
-        float edgeFade = smoothstep(0.0, 0.08, min(edgeDist.x, min(edgeDist.y, edgeDist.z)));
+        float edgeFade = smoothstep(0.0, 0.05, min(edgeDist.x, min(edgeDist.y, edgeDist.z)));
 
         float density = abs(val) * edgeFade;
-        float opacity = saturate(density * 1.8); 
+        float opacity = saturate(density * 2.0); 
         
         if (opacity > 0.001) {
             float weight = (1.0 - accumAlpha) * opacity;
@@ -173,7 +190,7 @@ fragment float4 fragment_main(VertexOut in [[stage_in]],
             accumAlpha += weight;
         }
 
-        if (accumAlpha >= 0.98) break; 
+        if (accumAlpha >= 0.95) break; 
     }
 
     return float4(accumColor, accumAlpha);

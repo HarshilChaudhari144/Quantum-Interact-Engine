@@ -1,3 +1,4 @@
+// Physics.hpp
 #ifndef PHYSICS_HPP
 #define PHYSICS_HPP
 
@@ -5,26 +6,28 @@
 #include <string>
 #include <simd/simd.h>
 #include <Eigen/Dense>
+#include <deque>
 
 // --- Physical Constants ---
 constexpr float ANGSTROM_TO_BOHR = 1.8897259886f;
 constexpr float BOHR_TO_ANGSTROM = 1.0f / ANGSTROM_TO_BOHR;
 
-// Standard STO-3G: 3 Primitives per Contracted Gaussian
 struct GaussianPrimitive {
-    float alpha; // Exponent
-    float d;     // Contraction coefficient
+    float alpha; 
+    float d;     
 };
 
-// ShellType expanded to include the 6 pure Cartesian d-orbitals (l=2)
+// ShellType expanded: 0-3 (S,P), 4-9 (Cartesian D), 10-14 (Spherical D)
 enum class ShellType { 
     S = 0, 
     Px = 1, Py = 2, Pz = 3,
+    // Cartesian D (Standard 6-set)
     Dxx = 4, Dyy = 5, Dzz = 6, 
-    Dxy = 7, Dxz = 8, Dyz = 9 
+    Dxy = 7, Dxz = 8, Dyz = 9,
+    // Spherical D (Pure 5-set)
+    Dz2 = 10, Dxz_s = 11, Dyz_s = 12, Dx2y2 = 13, Dxy_s = 14
 };
 
-// --- NEW ENUMS: Engine Configuration ---
 enum class BasisType { STO_3G, SIX_31G };
 enum class TheoryType { HF, DFT };
 
@@ -32,33 +35,32 @@ struct BasisFunction {
     simd_float3 center;
     ShellType type;
     std::vector<GaussianPrimitive> primitives;
-    int atomIndex; 
+    int atomIndex;
+    bool isSpherical = false; // Flag to trigger Spherical Harmonic transformation
 };
 
-// --- NEW STRUCT: For Density Fitting (RI) Auxiliary Basis ---
 struct AuxiliaryBasisFunction {
     simd_float3 center;
     ShellType type;
     std::vector<GaussianPrimitive> primitives;
     int atomIndex;
+    bool isSpherical = false;
 };
 
-// --- NEW STRUCT: For Numerical DFT Integration Grid ---
 struct GridPoint {
     simd_float3 position;
     float weight;
 };
 
-// Data structure for the Metal Compute Shader (Aligned to 16 bytes)
 struct GPUBasisFunction {
-    simd_float4 center;     // .xyz = position, .w = ShellType (cast to float)
-    simd_float4 alphas;     // [0..2] = exponents, [3] = padding/unused
-    simd_float4 coeffs;     // [0..2] = contraction coefficients,[3] = padding/unused
+    simd_float4 center;     
+    simd_float4 alphas;     
+    simd_float4 coeffs;     
 };
 
 struct Atom {
     std::string element;
-    simd_float3 position; // Now explicitly stored in Bohrs internally
+    simd_float3 position; 
     int atomicNumber;
 };
 
@@ -67,35 +69,35 @@ public:
     std::vector<Atom> atoms;
     std::vector<BasisFunction> basisSet;
 
-    // --- NEW: Advanced Architecture Data ---
     BasisType currentBasis = BasisType::STO_3G;
     std::vector<AuxiliaryBasisFunction> auxiliaryBasisSet;
     std::vector<GridPoint> integrationGrid;
-    Eigen::MatrixXf schwarzBounds; // Precomputed J_max for integral screening
+    Eigen::MatrixXf schwarzBounds; 
 
-    // --- Quantum Matrices (UHF Dual-Spin System) ---
-    Eigen::MatrixXf overlapMatrix;          // S (Shared by both spins)
-    
-    Eigen::MatrixXf densityMatrixAlpha;     // P_alpha
-    Eigen::MatrixXf densityMatrixBeta;      // P_beta
-    
-    Eigen::MatrixXf coefficientMatrixAlpha; // C_alpha
-    Eigen::MatrixXf coefficientMatrixBeta;  // C_beta
+    // --- Quantum Matrices ---
+    Eigen::MatrixXf overlapMatrix;          
+    Eigen::MatrixXf densityMatrixAlpha;     
+    Eigen::MatrixXf densityMatrixBeta;      
+    Eigen::MatrixXf coefficientMatrixAlpha; 
+    Eigen::MatrixXf coefficientMatrixBeta;  
 
-    // --- Orbital Energies (in eV) ---
+    // --- DIIS History Buffers ---
+    // Deque used to easily pop oldest matrices when max history is reached
+    std::deque<Eigen::MatrixXf> fockHistoryAlpha;
+    std::deque<Eigen::MatrixXf> errorHistoryAlpha;
+    std::deque<Eigen::MatrixXf> fockHistoryBeta;
+    std::deque<Eigen::MatrixXf> errorHistoryBeta;
+
     std::vector<float> orbitalEnergiesAlpha;
     std::vector<float> orbitalEnergiesBeta;
     
-    // --- Spin State ---
     int numAlpha = 0;
     int numBeta = 0;
 
-    // --- Energy State ---
     float totalEnergy = 0.0f;
-    float nuclearEnergy = 0.0f;       // Will be calculated in Hartrees
-    float electronicEnergy = 0.0f;    // Will be calculated in Hartrees
+    float nuclearEnergy = 0.0f;       
+    float electronicEnergy = 0.0f;    
     
-    // --- Lifecycle/Sync Flags ---
     uint32_t geometryVersion = 0;
     bool isConverged = false;      
     int lastIterationCount = 0;   
@@ -104,22 +106,23 @@ public:
     void addAtom(std::string element, simd_float3 pos);
     void updateAtomPosition(int index, simd_float3 newPos);
     void buildBasisSet(); 
-    
-    // --- NEW: Generator Declarations ---
     void buildAuxiliaryBasis();
     void buildIntegrationGrid();
-
     void calculateNuclearRepulsion();
     
     std::vector<GPUBasisFunction> getGPUBasisData() const;
     int getTotalElectrons() const;
-    
-    // Helper to automatically assign electrons to alpha/beta based on total charge
     void assignElectrons(int charge = 0, int multiplicity = 1);
+    
+    // Clear DIIS buffers (called when geometry or basis changes)
+    void resetDIIS() {
+        fockHistoryAlpha.clear(); errorHistoryAlpha.clear();
+        fockHistoryBeta.clear();  errorHistoryBeta.clear();
+    }
 
 private:
     void addSTO3G(int atomicNumber, simd_float3 pos, int atomIdx);
-    void add631G(int atomicNumber, simd_float3 pos, int atomIdx); // NEW: Split-valence generator
+    void add631G(int atomicNumber, simd_float3 pos, int atomIdx);
 };
 
 #endif
